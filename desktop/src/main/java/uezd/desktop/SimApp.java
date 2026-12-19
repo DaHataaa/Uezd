@@ -1393,16 +1393,21 @@ public final class SimApp extends ApplicationAdapter {
         drawHudBack();
         shapes.end();
 
-        // the chart line is part of the summary card, so it is drawn above the HUD background
+        // the chart line and text belong to the wing: clipped to the wing rectangle, so they stay hidden behind the
+        // summary while the wing slides out and below the top bar while it drops from above
         shapes.begin(ShapeRenderer.ShapeType.Line);
+        if (chartFlyVisible() && chartOrigin != 0) scissorWing();
         drawChartFlyLine();
-        shapes.end();
+        shapes.end();          // flush the lines while the wing clip is still active
+        scissorOff();
 
         batch.setProjectionMatrix(projection);
         batch.begin();
         drawHudText();
+        scissorOff();
         batch.end();
 
+        scissorOff();
         Gdx.gl.glDisable(GL20.GL_BLEND);
     }
 
@@ -2068,9 +2073,27 @@ public final class SimApp extends ApplicationAdapter {
         }
     }
 
-    /** People indoors barely show, so houses read as houses; near the cursor they light up in full colour (x-ray). */
-    private static final float INDOOR_ALPHA = 0.06f;   // residents inside buildings are practically invisible until the cursor gets close
+    /**
+     * Residents inside buildings are softly translucent (clearly visible, not ghostly); the cursor nearby brings them
+     * to full colour (x-ray). Anyone on the street is always drawn at alpha 1.0.
+     */
+    private static final float INDOOR_ALPHA = 0.52f;
     private static final float XRAY_OUTER_CELLS = 3.0f, XRAY_INNER_CELLS = 1.0f;
+
+    /**
+     * True only when the resident should be drawn as being INSIDE a building right now.
+     * The core walks a resident to the destination within the same tick that flips the state to "arrived", so during
+     * the viewer's glide along that last step (prev -> cur, renderAlpha < 1) the state already says "at the place"
+     * while the person is still visibly walking down the street. That is why the previous position is checked too:
+     * if the resident's previous spot was not inside this building, they have just arrived and are still on the way
+     * (opaque); once a tick starts with them already inside, they settle to the indoor look.
+     */
+    private boolean agentInsideNow(Agent a) {
+        if (a.placeId < 0 || a.task.phase == Task.MOVING) return false;
+        if (a.placeId >= sim.buildings.size()) return false;
+        Building b = sim.buildings.get(a.placeId);
+        return a.prevX >= b.x - 0.15 && a.prevX <= b.x + 1.15 && a.prevY >= b.y - 0.15 && a.prevY <= b.y + 1.15;
+    }
 
     private void drawAgents() {
         float cs = (float) (cellPx * zoom);
@@ -2090,7 +2113,7 @@ public final class SimApp extends ApplicationAdapter {
             // cursor nearby (x-ray) reveals them. Anyone on the street — walking, strolling, working, resting, sleeping
             // rough — is at alpha 1.0, always. The task phase is re-checked here so a walker can never be faded even
             // if the core ever left a placeId on them while moving.
-            boolean inside = a.placeId >= 0 && a.task.phase != Task.MOVING;
+            boolean inside = agentInsideNow(a);
             float r = cs * (a.age < params.population.workAge ? 0.17f : 0.25f);
             if (inside) r = Math.min(r, cs * 0.19f); // indoors residents are drawn smaller so they never touch the walls
             r = Math.max(2.2f, Math.min(r, 13f));
@@ -2235,8 +2258,8 @@ public final class SimApp extends ApplicationAdapter {
     }
 
     /** True when the resident is actually inside a building (the only case that gets any fade). */
-    private static boolean agentIndoors(Agent a) {
-        return a.placeId >= 0 && a.task.phase != Task.MOVING;
+    private boolean agentIndoors(Agent a) {
+        return agentInsideNow(a);
     }
 
     /** How visible a resident currently is: 1 on the street, 0..1 indoors depending on the cursor x-ray. */
@@ -2382,38 +2405,75 @@ public final class SimApp extends ApplicationAdapter {
         roundRect(x, y, ww, hh, r);
     }
 
-    /** Opacity of the panel surfaces: slightly see-through so the map breathes through, text stays fully opaque. */
-    private static final float CARD_ALPHA = 0.92f;
+    /**
+     * Opaque sheet with a solid hairline border. Nothing here is translucent on purpose: {@link #roundRect} is built
+     * from overlapping rectangles and circles, and any alpha < 1 would be blended twice in the overlaps, leaving
+     * darker seam artefacts at the rounded corners.
+     */
+    private static final float[] CARD_BORDER = mix(OUTLINE, 0.42f, SURFACE);
+    private static final float[] HOVER_RING = mix(PRIMARY, 0.85f, SURFACE);   // opaque hover outline over a card surface
 
-    /** Minimal Material surface: a near-flat translucent sheet with a hairline outline and one very soft shadow. */
     private void card(float x, float y, float ww, float hh) {
-        shapes.setColor(0.03f, 0.10f, 0.12f, 0.06f);
-        roundRect(x - 1f, y - 5f, ww + 2f, hh + 3f, CARD_R + 1f);
-        shapes.setColor(0.03f, 0.10f, 0.12f, 0.07f);
-        roundRect(x, y - 2f, ww, hh + 1f, CARD_R);
-        shapes.setColor(OUTLINE[0], OUTLINE[1], OUTLINE[2], 0.38f);
-        roundRect(x - 1f, y - 1f, ww + 2f, hh + 2f, CARD_R + 1f);
-        shapes.setColor(SURFACE[0], SURFACE[1], SURFACE[2], CARD_ALPHA);
+        shapes.setColor(CARD_BORDER[0], CARD_BORDER[1], CARD_BORDER[2], 1f);
+        roundRect(x - 1.2f, y - 1.2f, ww + 2.4f, hh + 2.4f, CARD_R + 1.2f);
+        shapes.setColor(SURFACE[0], SURFACE[1], SURFACE[2], 1f);
         roundRect(x, y, ww, hh, CARD_R);
     }
 
     /**
-     * Pill-shaped grab handle: a soft tonal pill with a thin accent outline and a clean chevron.
+     * Clips all following drawing (shapes and text alike) to a rectangle in HUD coordinates, always intersected with
+     * the area below the top app bar. Used while panels slide: text is drawn in a single batch after every shape, so
+     * without clipping it would paint over the panel that is sliding above it; the scissor keeps text/seams inside
+     * the moving sheet and makes the rail's/summary's text disappear exactly where the sheet edge covers it.
+     */
+    private void scissorOn(float x, float y, float ww, float hh) {
+        // text is deferred in the SpriteBatch, so whatever is already queued must be flushed under the OLD clip first
+        if (batch != null && batch.isDrawing()) batch.flush();
+        float sc = (float) Gdx.graphics.getBackBufferHeight() / h;
+        float topLimit = h - TOPBAR_H;
+        float xa = Math.max(0f, x), ya = Math.max(0f, y);
+        float xb = Math.min(w, x + ww), yb = Math.min(Math.min(h, topLimit), y + hh);
+        int ix = Math.round(xa * sc), iy = Math.round(ya * sc);
+        int iw = Math.max(0, Math.round(xb * sc) - ix), ih = Math.max(0, Math.round(yb * sc) - iy);
+        Gdx.gl.glEnable(GL20.GL_SCISSOR_TEST);
+        Gdx.gl.glScissor(ix, iy, iw, ih);
+    }
+
+    /** Restores the default HUD clip: the whole window below the top app bar. */
+    private void scissorBase() {
+        scissorOn(0f, 0f, w, h - TOPBAR_H);
+    }
+
+    private void scissorOff() {
+        if (batch != null && batch.isDrawing()) batch.flush();
+        Gdx.gl.glDisable(GL20.GL_SCISSOR_TEST);
+    }
+
+    /** The rectangle the chart wing currently occupies (used to keep its line and text inside the moving wing). */
+    private void scissorWing() {
+        float xa = chartXNow(), ya = chartYNow(), xb = xa + CHART_W + 4f, yb = ya + sumHNow() + 4f;
+        if (chartOrigin == 1) xa = Math.max(xa, sumRightNow());   // hides behind the summary while sliding out
+        scissorOn(xa, ya, xb - xa, yb - ya);
+    }
+
+    /**
+     * Pill-shaped grab handle: opaque surface / primary fill with an opaque accent ring and a clean chevron.
      * dir: 0 up, 1 down, 2 left, 3 right (the way the chevron points).
      */
     private void drawHandle(float hx, float hy, float hw, float hh, int dir, boolean hover) {
         float r = Math.min(hw, hh) * 0.5f;
-        shapes.setColor(0.03f, 0.10f, 0.12f, hover ? 0.10f : 0.07f);
-        roundRect(hx - 1f, hy - 3f, hw + 2f, hh + 2f, r + 1f);
-        float[] fill = hover ? PRIMARY : SURFACE;
-        shapes.setColor(fill[0], fill[1], fill[2], hover ? 1f : 0.97f);
-        roundRect(hx, hy, hw, hh, r);
-        if (!hover) {
-            // hairline accent ring: reads as an interactive handle without shouting
-            shapes.setColor(PRIMARY[0], PRIMARY[1], PRIMARY[2], 0.55f);
+        float[] chevron;
+        if (hover) {
+            shapes.setColor(PRIMARY[0], PRIMARY[1], PRIMARY[2], 1f);
             roundRect(hx - 1.2f, hy - 1.2f, hw + 2.4f, hh + 2.4f, r + 1.2f);
-            shapes.setColor(SURFACE[0], SURFACE[1], SURFACE[2], 0.98f);
+            chevron = ON_PRIMARY;
+        } else {
+            float[] ring = mix(PRIMARY, 0.55f, SURFACE);
+            shapes.setColor(ring[0], ring[1], ring[2], 1f);
+            roundRect(hx - 1.2f, hy - 1.2f, hw + 2.4f, hh + 2.4f, r + 1.2f);
+            shapes.setColor(SURFACE[0], SURFACE[1], SURFACE[2], 1f);
             roundRect(hx, hy, hw, hh, r);
+            chevron = PRIMARY;
         }
         float cx = hx + hw * 0.5f, cy = hy + hh * 0.5f;
         float dx = dir == 2 ? -1f : (dir == 3 ? 1f : 0f);
@@ -2422,7 +2482,6 @@ public final class SimApp extends ApplicationAdapter {
         float tipX = cx + dx * (reach * 0.62f), tipY = cy + dy * (reach * 0.62f);
         float baseX = cx - dx * (reach * 0.24f), baseY = cy - dy * (reach * 0.24f);
         float wing = reach * 0.68f;
-        float[] chevron = hover ? ON_PRIMARY : PRIMARY;
         shapes.setColor(chevron[0], chevron[1], chevron[2], 1f);
         shapes.rectLine(baseX - dy * wing, baseY + dx * wing, tipX, tipY, 2.8f);
         shapes.rectLine(baseX + dy * wing, baseY - dx * wing, tipX, tipY, 2.8f);
@@ -2496,13 +2555,22 @@ public final class SimApp extends ApplicationAdapter {
     // --- info card: top centre of the workspace right of the summary; the full sheet drops from the top edge
     private float cardCenterX() { return (sumRightNow() + (w - RIGHT_RAIL)) * 0.5f; }
     private float cardBaseX() { return cardCenterX() - CARD_W * 0.5f; }
-    /** Top edge of the card: at rest under the top bar; the expanded sheet starts above the screen and drops in. */
-    private float cardTop() {
-        float drop = cardSheetVisible() ? (1f - slideEase(cardAnim)) * (CARD_H + CARD_TOP_GAP + 8f) : 0f;
-        return h - TOPBAR_H - CARD_TOP_GAP - drop;
+    /** Resting top edge of the card column, right under the top bar. */
+    private float cardRestTop() { return h - TOPBAR_H - CARD_TOP_GAP; }
+    /**
+     * Bottom edge of the expanded sheet. At rest it sits under the top bar; while opening it starts completely above
+     * the screen (bottom edge at rest + CARD_H + 90) and drops straight down over the compact card, so the sheet is
+     * never seen flying up from the bottom of the window.
+     */
+    private float expandedCardY() {
+        return cardRestTop() - CARD_H + (1f - slideEase(cardAnim)) * (CARD_H + 90f);
     }
-    private float expandedCardY() { return cardTop() - CARD_H; }
-    private float compactCardY() { return cardTop() - CARD_COMPACT_H; }
+    /** Top edge of the expanded sheet while it slides; every line of the sheet content is laid out from here. */
+    private float sheetTop() { return expandedCardY() + CARD_H; }
+    /** The compact card always rests under the top bar, even while the full sheet drops over / rises off it. */
+    private float compactCardY() { return cardRestTop() - CARD_COMPACT_H; }
+    private float compactCardTop() { return cardRestTop(); }
+    private float compactNavY() { return compactCardTop() - 58f; }
     private float cardXNow() { return cardBaseX(); }
     private float compactXNow() { return cardBaseX(); }
     private float cardYNow() { return cardSheetVisible() ? expandedCardY() : compactCardY(); }
@@ -2510,13 +2578,13 @@ public final class SimApp extends ApplicationAdapter {
     // --- chart wing right of the summary: same height as the summary, follows its width
     private float chartBaseX() { return sumRightNow() + CHART_GAP; }
     private float chartY() { return (h - sumHNow()) * 0.5f; }
-    /** Slides out to the right from the summary, or drops down from the top when opened from the info card. */
+    /** Slides out to the right from behind the summary, or drops down from above the top edge when opened from a card. */
     private float chartXNow() {
         if (chartOrigin == 2) return chartBaseX();
-        return chartBaseX() - (1f - slideEase(chartFlyAnim)) * 64f;
+        return chartBaseX() - (1f - slideEase(chartFlyAnim)) * 110f;
     }
     private float chartYNow() {
-        if (chartOrigin == 2) return chartY() + (1f - slideEase(chartFlyAnim)) * 110f;
+        if (chartOrigin == 2) return chartY() + (1f - slideEase(chartFlyAnim)) * (h - chartY() + 24f);
         return chartY();
     }
 
@@ -2526,11 +2594,12 @@ public final class SimApp extends ApplicationAdapter {
     private float legendXFull() { return w - LEGEND_W - 16f; }
     private float legendXNow() { return legendXFull(); }
     private float legendSheetYFull() { return CONTROLS_Y + PILL_H + SHEET_GAP; }
-    private float legendSheetYNow() { return legendSheetYFull() - (1f - slideEase(legendAnim)) * (LEGEND_H + 30f); }
+    /** At rest the sheet sits above the pill; closed it is completely below the bottom edge (nothing peeks out). */
+    private float legendSheetYNow() { return legendSheetYFull() - (1f - slideEase(legendAnim)) * (LEGEND_H + legendSheetYFull() + 10f); }
     private float upravaPillX() { return 16f; }
     private float upravaPillY() { return CONTROLS_Y; }
     private float upravaYFull() { return CONTROLS_Y + PILL_H + SHEET_GAP; }
-    private float upravaY() { return upravaYFull() - (1f - slideEase(upravaAnim)) * (UPRAVA_H + 26f); }
+    private float upravaY() { return upravaYFull() - (1f - slideEase(upravaAnim)) * (UPRAVA_H + upravaYFull() + 10f); }
     private float upravaXNow() { return 16f; }
 
     // --- vertical speed rail on the right edge (pause at the bottom, the fastest preset at the top)
@@ -2642,8 +2711,8 @@ public final class SimApp extends ApplicationAdapter {
         cardHandleY = (cardSheetVisible() ? expandedCardY() : compactCardY()) - HANDLE_SHORT - 2f;
         if (!infoCardVisible()) return;
         float cx0 = cardXNow();
-        // card header: [←] [→] colour dot, title ... badge; the grab handle is on the top edge
-        navBtnY = cardTop() - 58f;
+        // card header: [←] [→] colour dot, title ... badge; everything is laid out from the sheet's moving top edge
+        navBtnY = sheetTop() - 58f;
         navBackX = cx0 + 14f;
         navFwdX = navBackX + NAV_BTN_W + 2f;
         if (residentSelected()) {
@@ -2661,7 +2730,7 @@ public final class SimApp extends ApplicationAdapter {
         }
         infoTabCount = infoTabLabels.length;
         layoutTabRow(infoTabLabels, cx0 + 16f, infoTabX, infoTabW);
-        infoTabY = cardTop() - 62f - TAB_H;
+        infoTabY = sheetTop() - 62f - TAB_H;
         if (infoTab >= infoTabCount) infoTab = 0;
         // in the expanded sheet the status badge sits at the right end of the tab row, leaving the whole header to the title
         glyphs.setText(fontSmall, infoBadgeText);
@@ -2848,40 +2917,25 @@ public final class SimApp extends ApplicationAdapter {
     }
 
     private void drawHudBack() {
-        // top app bar: flat translucent surface with a single hairline underneath (minimal Material, no shadow stack)
-        shapes.setColor(SURFACE[0], SURFACE[1], SURFACE[2], 0.92f);
-        shapes.rect(0, h - TOPBAR_H, w, TOPBAR_H);
-        shapes.setColor(OUTLINE[0], OUTLINE[1], OUTLINE[2], 0.28f);
-        shapes.rect(0, h - TOPBAR_H - 1f, w, 1f);
+        // ---- the chart wing is the lowest HUD layer: it slides out from BEHIND the summary/card and from under
+        //      the top app bar, so it is painted first and every other panel paints over it
+        drawChartFlyShapes();
 
-        // weather icon in a circular container
-        drawWeatherGlyph(30f, h - TOPBAR_H * 0.5f);
-
-        // chips
-        float chipY = h - TOPBAR_H + 13f, chipH = 28f;
-        for (int i = 0; i < chipCount; i++) {
-            float[] bg = switch (chipStyle[i]) {
-                case 1 -> weatherContainer(sim.weather);
-                case 2 -> SECONDARY_CONTAINER;
-                default -> SURFACE_HIGH;
-            };
-            shapes.setColor(bg[0], bg[1], bg[2], 1f);
-            roundRect(chipX[i], chipY, chipW[i], chipH, chipH * 0.5f);
-        }
-
-        // ---- summary: the rail stays in the middle of the left side; the full sheet slides out of the left edge
-        if (!summarySheetVisible()) {
+        // ---- summary: the rail is a persistent base layer; the full sheet slides in over it from the left edge
+        //      (the rail only disappears once the sheet completely covers it, so nothing blinks out during the motion)
+        if (summaryAnim < 0.999f) {
             float rx = railXNow(), ry = railY();
             card(rx, ry, RAIL_W, RAIL_H);
             for (int i = 0; i < railItems.size(); i++) {
                 RailItem it = railItems.get(i);
                 boolean active = chartFlyOpen && chartOrigin == 1 && it.label.equals(chartFlyLabel);
-                boolean hov = i == railHover && !summarySheetVisible();
+                boolean hov = i == railHover && summaryAnim < 0.02f;
                 float[] tileBg = active ? mix(PRIMARY, 0.10f, SURFACE_CONTAINER) : SURFACE_CONTAINER;
                 shapes.setColor(tileBg[0], tileBg[1], tileBg[2], 1f);
                 roundRect(it.x, it.y, it.w, it.h, 14f);
                 if (active || hov) {
-                    shapes.setColor(PRIMARY[0], PRIMARY[1], PRIMARY[2], active ? 0.75f : 0.45f);
+                    float[] ring = mix(PRIMARY, active ? 0.80f : 0.45f, SURFACE);
+                    shapes.setColor(ring[0], ring[1], ring[2], 1f);
                     roundRect(it.x - 1.2f, it.y - 1.2f, it.w + 2.4f, it.h + 2.4f, 15.2f);
                     shapes.setColor(tileBg[0], tileBg[1], tileBg[2], 1f);
                     roundRect(it.x, it.y, it.w, it.h, 14f);
@@ -2893,7 +2947,9 @@ public final class SimApp extends ApplicationAdapter {
                 drawMetricIcon(it.icon, it.iconX, it.iconY, 1.35f);
                 iconCut = SURFACE;
             }
-            drawHandle(railHandleX, railHandleY, HANDLE_SHORT, HANDLE_LONG, 3, railHandleHover);
+            // while the sheet is sliding its own handle rides the moving right edge, so the rail's handle rests only
+            // when the rail is actually collapsed
+            if (summaryAnim < 0.02f) drawHandle(railHandleX, railHandleY, HANDLE_SHORT, HANDLE_LONG, 3, railHandleHover);
         }
         if (summarySheetVisible()) {
             float sx = sumX(), sy = sumY();
@@ -2919,20 +2975,8 @@ public final class SimApp extends ApplicationAdapter {
             drawHandle(sumHandleX, sumHandleY, HANDLE_SHORT, HANDLE_LONG, 2, sumHandleHover);
         }
 
-        // ---- legend (bottom-right): the pill stays in the corner and toggles the sheet rising above it
-        {
-            float px = legendPillX(), py = legendPillY();
-            if (legendPillHover) {
-                shapes.setColor(PRIMARY[0], PRIMARY[1], PRIMARY[2], 0.80f);
-                roundRect(px - 1.6f, py - 1.6f, LEGEND_PILL_W + 3.2f, PILL_H + 3.2f, CARD_R + 1.6f);
-            }
-            card(px, py, LEGEND_PILL_W, PILL_H);
-            float dy = py + PILL_H * 0.5f;
-            drawLegendDot(px + 24f, dy, COL_SLEEP);
-            drawLegendDot(px + 36f, dy, COL_IDLE);
-            drawLegendDot(px + 48f, dy, COL_FARM);
-            drawLegendDot(px + 60f, dy, COL_EAT);
-        }
+        // ---- legend (bottom-right): the sheet rises from below the bottom edge and slides out from behind its pill,
+        //      so the sheet is drawn first and the pill (the collapsed form) always sits on top of it
         if (legendSheetVisible()) {
             float lxP = legendXNow(), lyP = legendSheetYNow();
             card(lxP, lyP, LEGEND_W, LEGEND_H);
@@ -2952,6 +2996,19 @@ public final class SimApp extends ApplicationAdapter {
                 drawMapIcon(i, mapColX[col], lyP + 108f - row * 23f - 11f);
             }
             drawHandle(legendHandleX, legendHandleY, HANDLE_LONG, HANDLE_SHORT, 1, legendHandleHover);
+        }
+        {
+            float px = legendPillX(), py = legendPillY();
+            if (legendPillHover) {
+                shapes.setColor(PRIMARY[0], PRIMARY[1], PRIMARY[2], 1f);
+                roundRect(px - 1.6f, py - 1.6f, LEGEND_PILL_W + 3.2f, PILL_H + 3.2f, CARD_R + 1.6f);
+            }
+            card(px, py, LEGEND_PILL_W, PILL_H);
+            float dy = py + PILL_H * 0.5f;
+            drawLegendDot(px + 24f, dy, COL_SLEEP);
+            drawLegendDot(px + 36f, dy, COL_IDLE);
+            drawLegendDot(px + 48f, dy, COL_FARM);
+            drawLegendDot(px + 60f, dy, COL_EAT);
         }
 
         // ---- vertical speed rail on the right edge: pause at the bottom, the fastest preset at the top
@@ -2990,23 +3047,24 @@ public final class SimApp extends ApplicationAdapter {
             if (residentSelected()) agentColor(sim.agents.get(selectedAgent), col);
             else buildingColor(sim.buildings.get(selectedBuilding), col);
             boolean sheetC = cardSheetVisible();
-            float dotX = navFwdX + NAV_BTN_W + 16f, dotY = navBtnY + NAV_BTN_H * 0.5f;
-            if (!sheetC) {
-                float cx = compactXNow(), cy = compactCardY();
+            float dotX = navFwdX + NAV_BTN_W + 16f;
+            // compact card: persistent base layer under the dropping full sheet (so nothing pops in or out)
+            if (cardAnim < 0.999f) {
+                float cx = compactXNow(), cy = compactCardY(), cny = compactNavY();
                 card(cx, cy, CARD_W, CARD_COMPACT_H);
-                drawNavButtonShapes(navBackX, navBtnY, false, !navBack.isEmpty(), navHoverBack);
-                drawNavButtonShapes(navFwdX, navBtnY, true, !navFwd.isEmpty(), navHoverFwd);
-                drawHandle(cardHandleX, cardHandleY, HANDLE_LONG, HANDLE_SHORT, 1, cardHandleHover);
-                drawLegendDot(dotX, dotY, col);
+                drawNavButtonShapes(navBackX, cny, false, !navBack.isEmpty(), navHoverBack);
+                drawNavButtonShapes(navFwdX, cny, true, !navFwd.isEmpty(), navHoverFwd);
+                drawLegendDot(dotX, cny + NAV_BTN_H * 0.5f, col);
                 drawMetricDecor(compactMetrics, compactActive, cx, cy, CARD_W, true, true);
+                // while the full sheet is moving, only its handle is shown (it rides the sheet's bottom edge)
+                if (!sheetC) drawHandle(cardBaseX() + (CARD_W - HANDLE_LONG) * 0.5f, cy - HANDLE_SHORT - 2f, HANDLE_LONG, HANDLE_SHORT, 1, cardHandleHover);
             }
             if (sheetC) {
                 float cx0 = cardXNow(), cy0 = expandedCardY();
                 card(cx0, cy0, CARD_W, CARD_H);
                 drawNavButtonShapes(navBackX, navBtnY, false, !navBack.isEmpty(), navHoverBack);
                 drawNavButtonShapes(navFwdX, navBtnY, true, !navFwd.isEmpty(), navHoverFwd);
-                drawHandle(cardHandleX, cardHandleY, HANDLE_LONG, HANDLE_SHORT, 0, cardHandleHover);
-                drawLegendDot(dotX, dotY, col);
+                drawLegendDot(dotX, navBtnY + NAV_BTN_H * 0.5f, col);
                 shapes.setColor(infoBadgeBg[0], infoBadgeBg[1], infoBadgeBg[2], 1f);
                 roundRect(infoBadgeX, infoBadgeY, infoBadgeW, 25f, 12.5f);
                 drawTabRowShapes(infoTabCount, infoTabX, infoTabW, infoTabY, infoTab, infoTabHover);
@@ -3033,20 +3091,37 @@ public final class SimApp extends ApplicationAdapter {
                         }
                     }
                 }
+                // the sheet's grab handle travels with its moving bottom edge, drawn last so it stays on top
+                drawHandle(cardHandleX, cardHandleY, HANDLE_LONG, HANDLE_SHORT, 0, cardHandleHover);
             }
         }
 
-        // ---- uprava (bottom-left) and the chart wing beside the summary sit above the other side panels
+        // ---- uprava deck + pill sit above the other panels
         drawUpravaShapes();
-        drawChartFlyShapes();
+
+        // ---- top app bar is painted LAST: a solid flat surface with a single hairline underneath, so the dropping
+        //      card sheet and the chart wing slide out from under the header and never cover it
+        shapes.setColor(SURFACE[0], SURFACE[1], SURFACE[2], 1f);
+        shapes.rect(0, h - TOPBAR_H, w, TOPBAR_H);
+        shapes.setColor(CARD_BORDER[0], CARD_BORDER[1], CARD_BORDER[2], 1f);
+        shapes.rect(0, h - TOPBAR_H - 1.2f, w, 1.2f);
+        drawWeatherGlyph(30f, h - TOPBAR_H * 0.5f);
+        float chipY = h - TOPBAR_H + 13f, chipH = 28f;
+        for (int i = 0; i < chipCount; i++) {
+            float[] bg = switch (chipStyle[i]) {
+                case 1 -> weatherContainer(sim.weather);
+                case 2 -> SECONDARY_CONTAINER;
+                default -> SURFACE_HIGH;
+            };
+            shapes.setColor(bg[0], bg[1], bg[2], 1f);
+            roundRect(chipX[i], chipY, chipW[i], chipH, chipH * 0.5f);
+        }
 
         // ---- floating tooltip (rail tiles, legend pill, uprava, chart flyout)
         if (!tipText.isEmpty()) {
             glyphs.setText(fontSmall, tipText);
             float tw = glyphs.width + 28f;
-            shapes.setColor(0.03f, 0.10f, 0.12f, 0.10f);
-            roundRect(tipX + 1f, tipY - 4f, tw, 30f, 15f);
-            shapes.setColor(INK[0], INK[1], INK[2], 0.94f);
+            shapes.setColor(INK[0], INK[1], INK[2], 1f);
             roundRect(tipX, tipY, tw, 30f, 15f);
         }
     }
@@ -3291,7 +3366,7 @@ public final class SimApp extends ApplicationAdapter {
     }
 
     private void drawHudText() {
-        // ---- top app bar
+        // ---- top app bar (never clipped by the HUD clip below it)
         fontTitle.setColor(PRIMARY[0], PRIMARY[1], PRIMARY[2], 1f);
         fontTitle.draw(batch, "УЕЗД", 54f, h - 17f);
         float chipY = h - TOPBAR_H + 13f;
@@ -3300,9 +3375,18 @@ public final class SimApp extends ApplicationAdapter {
             else fontMedium.setColor(INK[0], INK[1], INK[2], 1f);
             fontMedium.draw(batch, chipText[i], chipX[i] + 13f, chipY + 19f);
         }
+        if (hintVisible) {
+            fontSmall.setColor(INK_SOFT[0], INK_SOFT[1], INK_SOFT[2], 0.9f);
+            fontSmall.draw(batch, HINT, topHintX, h - 20f);
+        }
+        // everything below the header is clipped to the area under the top app bar, so a panel sliding out from
+        // under the header never paints text over it
+        scissorBase();
 
-        // ---- summary: the rail (short form) and the full sheet sliding in from the left edge
-        if (!summarySheetVisible()) {
+        // ---- summary: the rail (base layer) and the full sheet sliding in over it from the left edge
+        if (summaryAnim < 0.999f) {
+            // while the sheet slides in, the part of the rail it already covers is clipped away (no double text)
+            if (summarySheetVisible()) scissorOn(sumRightNow(), 0f, w - sumRightNow(), h);
             float rx = railXNow(), ry = railY();
             fontName.setColor(INK[0], INK[1], INK[2], 1f);
             fontName.draw(batch, "Сводка", rx + 18f, ry + RAIL_H - 15f);
@@ -3314,6 +3398,7 @@ public final class SimApp extends ApplicationAdapter {
                 fontSmall.setColor(INK_SOFT[0], INK_SOFT[1], INK_SOFT[2], 0.95f);
                 fontSmall.draw(batch, fit(fontSmall, it.label, it.w - 28f), it.labelX, it.labelY);
             }
+            if (summarySheetVisible()) scissorBase();
         }
         if (summarySheetVisible()) {
             float sx = sumX(), sy = sumY();
@@ -3342,6 +3427,8 @@ public final class SimApp extends ApplicationAdapter {
             fontName.draw(batch, "Легенда", px + 74f, py + 29.5f);
         }
         if (legendSheetVisible()) {
+            // the sheet rises from under the pill: its text is clipped to the area above the pill
+            scissorOn(0f, legendPillY() + PILL_H, w, h);
             float lxP = legendXNow(), lyPanel = legendSheetYNow();
             float lx = lxP + 18f;
             float row0 = lyPanel + LEGEND_H - 66f;
@@ -3367,12 +3454,7 @@ public final class SimApp extends ApplicationAdapter {
                 int row = i / 3, col = i % 3;
                 fontSmall.draw(batch, MAP_LEGEND_LABELS[i], mapColX[col] + 19f, lyPanel + 108f - row * 23f);
             }
-        }
-
-        // ---- top bar hint
-        if (hintVisible) {
-            fontSmall.setColor(INK_SOFT[0], INK_SOFT[1], INK_SOFT[2], 0.9f);
-            fontSmall.draw(batch, HINT, topHintX, h - 20f);
+            scissorBase();
         }
 
         // ---- vertical speed rail: short names beside the stops, full speed name (and the throttled note) to its left
@@ -3407,19 +3489,23 @@ public final class SimApp extends ApplicationAdapter {
             } else {
                 title = buildingTitle(sim.buildings.get(selectedBuilding));
             }
-            if (!sheetC) {
+            // the compact card is a persistent base layer: its text is clipped at the dropping sheet's bottom edge,
+            // so the sheet covers the compact text smoothly instead of the two texts overlapping
+            if (cardAnim < 0.999f) {
+                if (sheetC) scissorOn(0f, 0f, w, expandedCardY());
                 float cx = compactXNow();
-                drawInfoTitleAt(title, cx);
+                drawInfoTitleAt(title, cx, compactCardTop());
                 drawMetrics(compactMetrics, true);
                 if (infoHasCaption) {
                     fontSmall.setColor(INK_SOFT[0], INK_SOFT[1], INK_SOFT[2], compactActive != null ? 1f : 0.88f);
                     fontSmall.draw(batch, fit(fontSmall, compactCaption, CARD_W - 48f), cx + 24f, compactCardY() + 17f);
                 }
+                if (sheetC) scissorBase();
             }
             if (sheetC) {
                 float cx0 = cardXNow();
                 float listX = cx0 + 20f, listRight = cx0 + CARD_W - 20f;
-                drawInfoTitleAt(title, cx0);
+                drawInfoTitleAt(title, cx0, sheetTop());
                 fontSmall.setColor(INK[0], INK[1], INK[2], 1f);
                 fontSmall.draw(batch, infoBadgeText, infoBadgeX + 11f, infoBadgeY + 17.5f);
                 drawTabRowText(infoTabLabels, infoTabCount, infoTabX, infoTabW, infoTabY, infoTab, infoTabHover);
@@ -3439,13 +3525,20 @@ public final class SimApp extends ApplicationAdapter {
 
         // ---- uprava (bottom-left) and the chart wing beside the summary
         drawUpravaText();
-        drawChartFlyText();
+        if (chartFlyVisible() && chartOrigin != 0) {
+            // the wing's line and text stay inside the wing rectangle: hidden behind the summary while sliding out,
+            // and below the top bar while dropping in
+            scissorWing();
+            drawChartFlyText();
+            scissorBase();
+        }
 
         // ---- floating tooltip on top of everything
         if (!tipText.isEmpty()) {
             fontSmall.setColor(1f, 1f, 1f, 1f);   // tooltips are dark inverse-surface pills with white text
             fontSmall.draw(batch, tipText, tipX + 14f, tipY + 20f);
         }
+        scissorOff();
     }
 
     // =====================================================================
@@ -3676,8 +3769,8 @@ public final class SimApp extends ApplicationAdapter {
         prepareFlyChart();
         if (infoCardVisible() && !chartFlyVisible()) {
             infoHasCaption = true;
-            // compact card is laid out whenever it is on screen (including while the sheet is opening)
-            if (!cardSheetVisible()) {
+            // compact card is laid out for as long as it is visible (it stays underneath while the full sheet slides)
+            if (cardAnim < 0.999f) {
                 buildCompactInfo();
                 layoutCompactCard();
             }
@@ -3863,7 +3956,7 @@ public final class SimApp extends ApplicationAdapter {
      */
     private void layoutCompactCard() {
         // one row of four labelled tiles across the wide top card
-        float cx0 = compactXNow(), top = cardTop() - 62f, left = cx0 + 14f, innerW = CARD_W - 28f;
+        float cx0 = compactXNow(), top = compactCardTop() - 62f, left = cx0 + 14f, innerW = CARD_W - 28f;
         float gapX = 8f, tileH = 50f, tileW = (innerW - gapX * 3f) / 4f;
         for (int i = 0; i < compactMetrics.size() && i < 4; i++) {
             Metric m = compactMetrics.get(i);
@@ -4692,23 +4785,8 @@ public final class SimApp extends ApplicationAdapter {
     }
 
     private void drawUpravaShapes() {
-        // ---- control pill at the bottom-left corner (always visible; active and clickable while the deck is open)
-        {
-            float px = upravaPillX(), py = upravaPillY();
-            if (upravaPillHover) {
-                shapes.setColor(PRIMARY[0], PRIMARY[1], PRIMARY[2], 0.80f);
-                roundRect(px - 1.6f, py - 1.6f, UPRAVA_PILL_W + 3.2f, PILL_H + 3.2f, CARD_R + 1.6f);
-            }
-            card(px, py, UPRAVA_PILL_W, PILL_H);
-            shapes.setColor(PRIMARY[0], PRIMARY[1], PRIMARY[2], 1f);
-            shapes.circle(px + 26f, py + PILL_H * 0.5f, 7f, 16);
-            int pending = sim.orders.size();
-            if (pending > 0) {
-                shapes.setColor(GOLD[0], GOLD[1], GOLD[2], 0.95f);
-                shapes.circle(px + UPRAVA_PILL_W - 26f, py + PILL_H * 0.5f, 12f, 20);
-            }
-        }
-        // ---- the wide control deck rising above the pill: header | mode | works | queue
+        // ---- the wide control deck rises first, and the pill (the collapsed form) is drawn last so the deck
+        //      slides out from behind it while opening and hides behind it while closing
         if (upravaSheetVisible()) {
             float x = upravaXNow(), y = upravaY();
             card(x, y, UPRAVA_W, UPRAVA_H);
@@ -4720,7 +4798,7 @@ public final class SimApp extends ApplicationAdapter {
             drawHandle(upravaCollapseX, upravaCollapseY, HANDLE_LONG, HANDLE_SHORT, 1, upravaCollapseHover);
             boolean on = sim.autoBuild;
             if (upravaToggleHover) {
-                shapes.setColor(PRIMARY[0], PRIMARY[1], PRIMARY[2], 0.85f);
+                shapes.setColor(HOVER_RING[0], HOVER_RING[1], HOVER_RING[2], 1f);
                 roundRect(upravaToggleX - 1.6f, upravaToggleY - 1.6f, UPRAVA_TOGGLE_W + 3.2f, UPRAVA_TOGGLE_H + 3.2f, 17.6f);
             }
             float[] tb = on ? SURFACE_HIGH : SURFACE;
@@ -4734,7 +4812,7 @@ public final class SimApp extends ApplicationAdapter {
             for (int i = 0; i < UPRAVA_KINDS.length; i++) {
                 float bx = upravaOptX[i], by = upravaOptY[i];
                 if (upravaOptHover == i) {
-                    shapes.setColor(PRIMARY[0], PRIMARY[1], PRIMARY[2], 0.85f);
+                    shapes.setColor(HOVER_RING[0], HOVER_RING[1], HOVER_RING[2], 1f);
                     roundRect(bx - 1.6f, by - 1.6f, UPRAVA_OPT_W + 3.2f, UPRAVA_OPT_H + 3.2f, 15.6f);
                 }
                 float[] bg = upravaOptHover == i ? SURFACE : SURFACE_HIGH;
@@ -4744,11 +4822,27 @@ public final class SimApp extends ApplicationAdapter {
             for (int i = 0; i < upravaQueueKindsCount; i++) {
                 boolean hov = upravaQueueHover == i;
                 if (hov) {
-                    shapes.setColor(PRIMARY[0], PRIMARY[1], PRIMARY[2], 0.85f);
+                    shapes.setColor(HOVER_RING[0], HOVER_RING[1], HOVER_RING[2], 1f);
                     roundRect(upravaQueueX[i] - 1.4f, upravaQueueY[i] - 1.4f, upravaQueueW[i] + 2.8f, upravaQueueH[i] + 2.8f, 13.4f);
                 }
                 shapes.setColor(SECONDARY_CONTAINER[0], SECONDARY_CONTAINER[1], SECONDARY_CONTAINER[2], 1f);
                 roundRect(upravaQueueX[i], upravaQueueY[i], upravaQueueW[i], upravaQueueH[i], 12f);
+            }
+        }
+        // ---- control pill at the bottom-left corner (always visible, stays on top of the rising deck)
+        {
+            float px = upravaPillX(), py = upravaPillY();
+            if (upravaPillHover) {
+                shapes.setColor(PRIMARY[0], PRIMARY[1], PRIMARY[2], 1f);
+                roundRect(px - 1.6f, py - 1.6f, UPRAVA_PILL_W + 3.2f, PILL_H + 3.2f, CARD_R + 1.6f);
+            }
+            card(px, py, UPRAVA_PILL_W, PILL_H);
+            shapes.setColor(PRIMARY[0], PRIMARY[1], PRIMARY[2], 1f);
+            shapes.circle(px + 26f, py + PILL_H * 0.5f, 7f, 16);
+            int pending = sim.orders.size();
+            if (pending > 0) {
+                shapes.setColor(GOLD[0], GOLD[1], GOLD[2], 1f);
+                shapes.circle(px + UPRAVA_PILL_W - 26f, py + PILL_H * 0.5f, 12f, 20);
             }
         }
     }
@@ -4766,6 +4860,8 @@ public final class SimApp extends ApplicationAdapter {
             }
         }
         if (upravaSheetVisible()) {
+            // the deck rises from behind its pill: its text is clipped to the area above the pill
+            scissorOn(0f, upravaPillY() + PILL_H, w, h);
             float x = upravaXNow(), y = upravaY();
             // block 1: title, treasury and reserve
             fontName.setColor(INK[0], INK[1], INK[2], 1f);
@@ -4809,6 +4905,7 @@ public final class SimApp extends ApplicationAdapter {
                     fontSmall.draw(batch, "+" + upravaQueueExtra, x + 1068f + 2f * (UPRAVA_CHIP_W + UPRAVA_CHIP_GAP) + 2f, y + 37f);
                 }
             }
+            scissorBase();
         }
     }
 
@@ -5152,7 +5249,8 @@ public final class SimApp extends ApplicationAdapter {
                 shapes.setColor(tileBg[0], tileBg[1], tileBg[2], 1f);
                 roundRect(m.tileX, m.tileY, m.tileW, m.tileH, 14f);
                 if (isActive) {
-                    shapes.setColor(PRIMARY[0], PRIMARY[1], PRIMARY[2], 0.75f);
+                    float[] ring = mix(PRIMARY, 0.80f, SURFACE);
+                    shapes.setColor(ring[0], ring[1], ring[2], 1f);
                     roundRect(m.tileX - 1.2f, m.tileY - 1.2f, m.tileW + 2.4f, m.tileH + 2.4f, 15.2f);
                     shapes.setColor(tileBg[0], tileBg[1], tileBg[2], 1f);
                     roundRect(m.tileX, m.tileY, m.tileW, m.tileH, 14f);
@@ -5506,19 +5604,19 @@ public final class SimApp extends ApplicationAdapter {
         }
     }
 
-    private void drawInfoTitleAt(String title, float cardX) {
-        // header layout: [←] [→] colour dot, title ... (the grab handle sits on the top edge, the badge on the tab row)
+    private void drawInfoTitleAt(String title, float cardX, float top) {
+        // header layout: [←] [→] colour dot, title ... (the grab handle hangs under the bottom edge, the badge on the tab row)
         float titleMax = Math.max(80f, CARD_W - 92f - 18f);
         float tx = cardX + 92f;
         fontName.setColor(PRIMARY[0], PRIMARY[1], PRIMARY[2], 1f);
         glyphs.setText(fontName, title);
         if (glyphs.width <= titleMax) {
-            fontName.draw(batch, title, tx, cardTop() - 40f);
+            fontName.draw(batch, title, tx, top - 40f);
         } else {
             // long names: fall back to the slightly smaller bold body font instead of cutting the name
             glyphs.setText(fontBold, title);
             fontBold.setColor(PRIMARY[0], PRIMARY[1], PRIMARY[2], 1f);
-            fontBold.draw(batch, fit(fontBold, title, titleMax), tx, cardTop() - 40.5f);
+            fontBold.draw(batch, fit(fontBold, title, titleMax), tx, top - 40.5f);
         }
     }
 
