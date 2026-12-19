@@ -1,0 +1,3503 @@
+package uezd.core.sim;
+
+import uezd.core.Params;
+import uezd.core.Rng;
+import uezd.core.model.Agent;
+import uezd.core.model.Blame;
+import uezd.core.model.Building;
+import uezd.core.model.Household;
+import uezd.core.model.Mem;
+import uezd.core.model.NameGen;
+import uezd.core.model.Org;
+import uezd.core.model.Task;
+import uezd.core.model.TaskType;
+import uezd.core.model.Weather;
+
+import java.util.ArrayDeque;
+import java.util.ArrayList;
+import java.util.Arrays;
+
+/**
+ * The whole living town. Pure Java, no graphics, fully deterministic for a given seed and params.
+ *
+ * Pass 1 ("life and bread"):
+ *  - households with shared wallet, shared food stock and a home;
+ *  - agents with needs (satiety, energy, health), traits, skills, beliefs, trust and grievance;
+ *  - utility-based decisions every time a task ends (no schedule tables, no scripted events);
+ *  - farms (municipal, emplоy workers) and shops (municipal, cashier + queue);
+ *  - food production, wholesale restocking, adaptive retail price, wages;
+ *  - conversations at workplaces, shops and homes (opinions, grievance and trust contagion);
+ *  - simple demography: aging, birth, death, starvation.
+ */
+public final class Simulation {
+    public enum DeathCause { STARVATION, OTHER }
+
+    public final Params p;
+    public final long seed;
+    public final Rng rng;
+
+    public final int mapSize;
+    public final double[] fertility;
+    /** Stream cells, indexed y * mapSize + x. */
+    public final boolean[] water;
+    /** Footpath wear per cell, indexed y * mapSize + x. Built by the agents' own feet. */
+    public final float[] wear;
+    /** Planned town streets (packed earth), indexed y * mapSize + x. */
+    public final boolean[] street;
+    /** Central square paving, indexed y * mapSize + x. */
+    public final boolean[] plaza;
+    /** Cells taken by buildings during planning (lots never overlap). */
+    private boolean[][] occupied;
+    /** Candidate building lots along the streets, ordered from the centre outward. */
+    private int[][] planLots = new int[0][];
+    /** Rightmost water cell of the stream in each row (-1 if none); the town is built on its eastern bank. */
+    private final int[] riverRight;
+
+    public final ArrayList<Agent> agents = new ArrayList<>();
+    public final ArrayList<Household> households = new ArrayList<>();
+    public final ArrayList<Building> buildings = new ArrayList<>();
+    public final ArrayList<Org> orgs = new ArrayList<>();
+    // org ids by kind; shops / schools / hospitals grow when the municipal development programme builds new ones
+    public int[] shopIds = new int[0];
+    public int[] farmIds = new int[0];
+    public int[] schoolIds = new int[0];
+    public int[] townHallIds = new int[0];
+    public int[] hospitalIds = new int[0];
+
+    public final ArrayList<DailySnapshot> daily = new ArrayList<>();
+
+    public long tick = 0;
+    public final int ticksPerDay;
+    public final int ticksPerHour;
+    public final int ticksPerYear;
+    /** Working minutes a cashier gets in one tick (10 at the default 144 ticks a day). */
+    private final double minutesPerTick;
+    /** Share of an hour that one tick lasts (1/6 at the default 144 ticks a day). */
+    private final double hoursPerTick;
+
+    // --- counters (cumulative over the run)
+    public long births = 0;
+    public long deaths = 0;
+    public long starvationDeaths = 0;
+    public long purchases = 0;
+    public double purchasedUnits = 0;
+    public long meals = 0;
+    public long giveups = 0;
+    public long stockouts = 0;
+    public long cashierAbsentTicks = 0;
+    public long conversations = 0;
+    public long ties = 0;
+    public long hires = 0;
+    public double producedFood = 0;
+    public double consumedFood = 0;
+    public double unpaidWages = 0;
+    /** Town treasury: collects taxes and settles the municipal sector; pays child allowance. */
+    public double treasury;
+    public double taxesCollected = 0;
+    public double allowancePaid = 0;
+    /** Money the treasury paid outside the town for public works (materials and contractors): leaves the local economy. */
+    public double worksSpent = 0;
+    public double housingTaxCollected = 0;
+    public double spoiledFood = 0;
+    public long evictions = 0;
+    public long registrations = 0;
+    public long schoolTicks = 0;
+    public long illnessCases = 0;
+    public long illnessDeaths = 0;
+    /** Patients cured by doctors in the hospital. */
+    public long healedCases = 0;
+    /** Treatment fees paid by households to the hospital. */
+    public double treatmentFees = 0;
+    /** Log houses finished by the builders (founders' sites, private and municipal commissions). */
+    public long housesBuilt = 0;
+    /** Construction sites ever started. */
+    public long constructionStarted = 0;
+    /** New municipal shops, schools and hospitals opened by the town development programme. */
+    public long civicBuilt = 0;
+    /** Street lamps and trees planted by the town improvement works. */
+    public long lampsBuilt = 0;
+    public long treesPlanted = 0;
+    /** Council orders (the player's queue of public works), executed in order as the treasury and the brigade allow. */
+    public final ArrayDeque<Building.Type> orders = new ArrayDeque<>();
+    /** The town orders public works by itself (see town.autoBuild); council orders are always carried out. */
+    public boolean autoBuild;
+    /** Strolls started by residents (idle time spent at the square or under a tree). */
+    public long strolls = 0;
+    /** Random multiplier of the harvest for the current year (see nature.harvestShockSd). */
+    public double harvestShock = 1.0;
+    /** Today's weather (changes at the end of every day, with spells). */
+    public Weather weather = Weather.CLEAR;
+    private double seasonNow = 1.0;
+
+    private static final String[] SEASON_LABEL = {"весна", "лето", "осень", "зима"};
+    private static final String[] MONTH_LABEL = {"март", "апрель", "май", "июнь", "июль", "август",
+            "сентябрь", "октябрь", "ноябрь", "декабрь", "январь", "февраль"};
+    private static final String[] MONTH_GENITIVE = {"марта", "апреля", "мая", "июня", "июля", "августа",
+            "сентября", "октября", "ноября", "декабря", "января", "февраля"};
+
+    // --- rule coefficients (structure of the formulas; the tunable weights live in Params)
+    // blame attribution: how strongly each trait or belief feeds its channel (bases are in social.blame*Base)
+    private static final double BLAME_GOV_LOW_TRUST = 0.5;
+    private static final double BLAME_GOV_KNOWLEDGE = 0.2;
+    private static final double BLAME_GOV_INDEPENDENCE = 0.2;
+    private static final double BLAME_RICH_EQUALITY = 0.5;
+    private static final double BLAME_OUTSIDERS_TRADITION = 0.4;
+    private static final double BLAME_SELF_SUGGESTIBILITY = 0.3;
+    private static final double BLAME_SELF_TRUST = 0.2;
+    // utility bonuses for special circumstances in decide()
+    private static final double REGISTER_UNEMPLOYED_BONUS = 40.0; // a jobless adult is eager to get registered
+    private static final double HEAL_LOW_HEALTH = 50.0;          // below this health a sick person is extra eager to heal
+    private static final double HEAL_LOW_HEALTH_BONUS = 25.0;
+    private static final double WORK_HUNGRY_BONUS = 30.0;        // pull of a job when the family has no food at home
+    private static final double FIND_JOB_NEED_FACTOR = 0.9;      // job search weighs money slightly less than working
+    private static final double FIND_JOB_DISTANCE_WEIGHT = 0.08; // utility lost per cell of distance when choosing a job
+    private static final double SWITCH_DISTANCE_WEIGHT = 0.02;   // ... when considering a move to another workplace
+    private static final double PRICE_AVERSION_SCALE = 20.0;     // the price of a purchase relative to the family's purse
+    private static final double PRICE_AVERSION_FLOOR = 20.0;
+    // health: risk multipliers by condition (factors are in health.*)
+    private static final double SICK_HUNGRY_SATIETY = 30.0;
+    private static final double SICK_CHILD_AGE = 10.0;
+    private static final double SICK_ELDER_AGE = 55.0;
+    // strolls: where people like to walk
+    private static final double HOMELESS_AMENITY = 0.2;          // no comfort of one's own: walks are still a little pleasant
+    private static final double STROLL_TREE_CHANCE = 0.6;        // if a grown tree stands nearby, most strolls head there
+    private static final double STROLL_TREE_RADIUS_MIN = 0.62, STROLL_TREE_RADIUS_MAX = 0.95;
+    private static final double STROLL_SQUARE_RADIUS_MIN = 1.15, STROLL_SQUARE_RADIUS_MAX = 1.85;
+
+    // --- initial totals, used by invariants
+    public final double initialMoney;
+    public final double initialFood;
+
+    // --- daily accumulators
+    private double dayQueueSum = 0;
+    private long dayQueueSamples = 0;
+    private int dayQueueMax = 0;
+
+    // --- price statistics over all ticks
+    private double priceAccum = 0;
+    private long priceSamples = 0;
+    private double priceMin = Double.MAX_VALUE;
+    private double priceMax = 0;
+    private double lastSoldAtAdjust = 0;
+
+    // --- reusable scratch
+    private final Choice choice = new Choice();
+    private int[] groupOffset = new int[0];
+    private int[] groupFlat = new int[0];
+    private int[] shopOrder = new int[0];
+
+    public Simulation(Params params, long seed) {
+        this.p = params;
+        this.seed = seed;
+        this.rng = new Rng(seed);
+        this.autoBuild = p.town.autoBuild;
+        this.ticksPerDay = p.sim.ticksPerDay;
+        this.ticksPerHour = ticksPerDay / 24;
+        this.ticksPerYear = ticksPerDay * p.sim.daysPerYear;
+        this.minutesPerTick = 1440.0 / ticksPerDay;
+        this.hoursPerTick = 1.0 / ticksPerHour;
+        this.mapSize = p.world.mapSize;
+        this.fertility = new double[mapSize * mapSize];
+        this.water = new boolean[mapSize * mapSize];
+        this.wear = new float[mapSize * mapSize];
+        this.street = new boolean[mapSize * mapSize];
+        this.plaza = new boolean[mapSize * mapSize];
+        this.occupied = new boolean[mapSize][mapSize];
+        this.riverRight = new int[mapSize];
+        Arrays.fill(riverRight, -1);
+
+        generateTerrain();
+        generateRiver();
+        generateTownPlan();
+
+        // --- buildings: farms on the outskirts, civic buildings on the central square, then houses along streets
+        ArrayList<Integer> farmList = new ArrayList<>();
+        ArrayList<Integer> townHallList = new ArrayList<>();
+
+        int cx = mapSize / 2;
+        int cy = mapSize / 2;
+        int sq = Math.max(0, p.world.squareRadius);
+
+        // farms on a ring around the outskirts
+        for (int i = 0; i < p.kinds.farm.initialCount; i++) {
+            double ang = (Math.PI * 2.0 * i) / Math.max(1, p.kinds.farm.initialCount) + rng.range(-0.35, 0.35);
+            double rad = mapSize * 0.33;
+            int x = clampCell((int) Math.round(cx + Math.cos(ang) * rad));
+            int y = clampCell((int) Math.round(cy + Math.sin(ang) * rad));
+            int[] cell = findFreeCellNear(x, y);
+            occupied[cell[0]][cell[1]] = true;
+            Building b = new Building(buildings.size(), Building.Type.FARM, cell[0], cell[1]);
+            buildings.add(b);
+            farmList.add(b.id);
+            Org org = new Org(orgs.size(), Org.Type.FARM, b.id);
+            org.cash = p.kinds.farm.initialCash;
+            org.stock = 0;
+            org.openTick = hourToTick(p.kinds.farm.openHour);
+            org.closeTick = hourToTick(p.kinds.farm.closeHour);
+            for (int s = 0; s < p.kinds.farm.slots; s++) {
+                org.slots.add(new Org.Slot(org.id, "рабочий", p.kinds.farm.wagePerHour, org.openTick, org.closeTick));
+            }
+            b.orgId = org.id;
+            orgs.add(org);
+        }
+
+        // shops on the west and east sides of the central square
+        for (int i = 0; i < p.kinds.shop.initialCount; i++) {
+            int[] cell = placeCivic(i == 0 ? cx - sq : cx + sq, cy);
+            Building b = new Building(buildings.size(), Building.Type.SHOP, cell[0], cell[1]);
+            buildings.add(b);
+            openShop(b, p.kinds.shop.initialCash, p.kinds.shop.initialStock, p.market.foodPriceStart);
+        }
+
+        // school on the south side of the square
+        for (int i = 0; i < p.kinds.school.initialCount; i++) {
+            int[] cell = placeCivic(cx, cy - sq);
+            Building b = new Building(buildings.size(), Building.Type.SCHOOL, cell[0], cell[1]);
+            buildings.add(b);
+            openSchool(b);
+        }
+
+        // town hall (uprava) on the north side of the square
+        for (int i = 0; i < p.kinds.hall.initialCount; i++) {
+            int[] cell = placeCivic(cx, cy + sq);
+            Building b = new Building(buildings.size(), Building.Type.TOWN_HALL, cell[0], cell[1]);
+            buildings.add(b);
+            townHallList.add(b.id);
+            Org org = new Org(orgs.size(), Org.Type.ADMIN, b.id);
+            org.openTick = hourToTick(p.kinds.hall.openHour);
+            org.closeTick = hourToTick(p.kinds.hall.closeHour);
+            for (int s = 0; s < p.kinds.hall.slots; s++) {
+                org.slots.add(new Org.Slot(org.id, "писарь", p.kinds.hall.wagePerHour, org.openTick, org.closeTick));
+            }
+            b.orgId = org.id;
+            orgs.add(org);
+        }
+
+        // zemstvo hospital on a corner of the square (north-east first)
+        for (int i = 0; i < p.kinds.hospital.initialCount; i++) {
+            int[] cell = placeCivic(cx + sq, cy + sq);
+            Building b = new Building(buildings.size(), Building.Type.HOSPITAL, cell[0], cell[1]);
+            buildings.add(b);
+            openHospital(b);
+        }
+
+        for (int oi = 0; oi < orgs.size(); oi++) {
+            Org o = orgs.get(oi);
+            if (o.type != Org.Type.BUILDER) o.vacantSlots = o.slots.size(); // builders' seats were counted when opened
+        }
+
+        this.farmIds = farmList.stream().mapToInt(Integer::intValue).toArray();
+        this.townHallIds = townHallList.stream().mapToInt(Integer::intValue).toArray();
+
+        // --- lots along the planned streets, ordered from the centre outward
+        buildLotList(cx, cy);
+
+        // --- households, houses along the streets and residents
+        for (int h = 0; h < p.population.initialHouseholds; h++) {
+            Household hh = new Household(h);
+            households.add(hh);
+            hh.money = Math.max(0, rng.gaussian(p.population.initialMoney, p.population.initialMoneySd));
+            hh.food = p.population.initialFood;
+
+            int[] cell = nextLot();
+            if (cell == null) cell = findFreeCellNear(cx + rng.rangeInt(-10, 10), cy + rng.rangeInt(-10, 10));
+            occupied[cell[0]][cell[1]] = true;
+            Building house = new Building(buildings.size(), Building.Type.HOUSE, cell[0], cell[1]);
+            house.householdId = h;
+            hh.homeBuilding = house.id;
+            buildings.add(house);
+
+            double hx = house.centerX();
+            double hy = house.centerY();
+
+            boolean couple = rng.chance(0.65);
+            Agent firstAdult = null;
+            Agent secondAdult = null;
+            if (couple) {
+                boolean firstMale = rng.chance(0.5);
+                firstAdult = spawnAdult(hh, hx, hy, firstMale);
+                secondAdult = spawnAdult(hh, hx, hy, !firstMale);
+            } else {
+                firstAdult = spawnAdult(hh, hx, hy, rng.chance(0.5));
+            }
+            int children = pickChildCount(couple);
+            for (int c = 0; c < children; c++) {
+                Agent model = (secondAdult != null && rng.chance(0.5)) ? secondAdult : firstAdult;
+                spawnChildFromModel(hh, hx, hy, model, rng.range(0.0, 17.9));
+            }
+        }
+
+        // --- founders' construction sites: municipal log houses for the future
+        if (p.construction.enabled) {
+            for (int i = 0; i < p.construction.initialSites && i < p.kinds.house.maxSites; i++) {
+                startConstruction(-1, Building.Type.HOUSE);
+            }
+        }
+
+        // --- initial employment: cashiers (random), teachers (best knowledge), clerks (best influence),
+        //     then builders' brigades, then farms
+        ArrayList<Agent> pool = new ArrayList<>();
+        for (Agent a : agents) {
+            if (a.age >= p.population.workAge) pool.add(a);
+        }
+        shuffle(pool);
+        for (Org org : orgs) {
+            if (org.type != Org.Type.SHOP) continue;
+            for (int s = 0; s < org.slots.size() && !pool.isEmpty(); s++) {
+                assignJob(pool.remove(0), org, s);
+            }
+        }
+        for (Org org : orgs) {
+            if (org.type != Org.Type.SCHOOL) continue;
+            for (int s = 0; s < org.slots.size() && !pool.isEmpty(); s++) {
+                assignJob(pool.remove(bestBySkill(pool, true)), org, s);
+            }
+        }
+        for (Org org : orgs) {
+            if (org.type != Org.Type.ADMIN) continue;
+            for (int s = 0; s < org.slots.size() && !pool.isEmpty(); s++) {
+                assignJob(pool.remove(bestBySkill(pool, false)), org, s);
+            }
+        }
+        for (Org org : orgs) {
+            if (org.type != Org.Type.HEALER) continue;
+            for (int s = 0; s < org.slots.size() && !pool.isEmpty(); s++) {
+                assignJob(pool.remove(bestBySkill(pool, true)), org, s);
+            }
+        }
+        for (Org org : orgs) {
+            if (org.type != Org.Type.BUILDER) continue;
+            for (int s = 0; s < org.slots.size() && !pool.isEmpty(); s++) {
+                assignJob(pool.remove(0), org, s);
+            }
+        }
+        for (Org org : orgs) {
+            if (org.type != Org.Type.FARM) continue;
+            for (int s = 0; s < org.slots.size() && !pool.isEmpty(); s++) {
+                assignJob(pool.remove(0), org, s);
+            }
+        }
+
+        for (Agent a : agents) {
+            if (a.alive) updateBlame(a);
+        }
+
+        this.treasury = p.fiscal.treasuryInitial;
+
+        double money = 0;
+        for (Household hh : households) money += hh.money;
+        for (Org org : orgs) money += org.cash;
+        money += treasury;
+        this.initialMoney = money;
+
+        double food = 0;
+        for (Household hh : households) food += hh.food;
+        for (Org org : orgs) food += org.stock;
+        this.initialFood = food;
+
+        this.harvestShock = drawHarvestShock();
+        this.tick = p.sim.startTickOfDay;
+        this.weather = drawWeather(null);
+    }
+
+    // =====================================================================
+    // Nature: seasons and weather
+    // =====================================================================
+
+    public int dayOfYear() {
+        return (int) ((tick / ticksPerDay) % p.sim.daysPerYear);
+    }
+
+    /** Length of one season in days: the year is split into four equal seasons. */
+    public int seasonLength() {
+        return Math.max(1, p.sim.daysPerYear / 4);
+    }
+
+    public int seasonIndex() {
+        int s = dayOfYear() / seasonLength();
+        return Math.max(0, Math.min(3, s));
+    }
+
+    public String seasonLabel() {
+        return SEASON_LABEL[seasonIndex()];
+    }
+
+    public String monthLabel() {
+        return MONTH_LABEL[(dayOfYear() / 30) % 12];
+    }
+
+    public String monthGenitive() {
+        return MONTH_GENITIVE[(dayOfYear() / 30) % 12];
+    }
+
+    /** 1-based year counter. */
+    public int yearNumber() {
+        return (int) ((tick / ticksPerDay) / p.sim.daysPerYear) + 1;
+    }
+
+    /** 1-based day within the 30-day month. */
+    public int dayOfMonth() {
+        return dayOfYear() % 30 + 1;
+    }
+
+    /** e.g. "12 марта, год 1". */
+    public String dateLabel() {
+        return dayOfMonth() + " " + monthGenitive() + ", год " + yearNumber();
+    }
+
+    private double[] seasonProbs(int season) {
+        return switch (season) {
+            case 0 -> p.nature.spring;
+            case 1 -> p.nature.summer;
+            case 2 -> p.nature.autumn;
+            default -> p.nature.winter;
+        };
+    }
+
+    /** Picks the weather for the new day: spells persist with some probability, otherwise a seasonal draw. */
+    private Weather drawWeather(Weather previous) {
+        if (!p.nature.enabled) return Weather.CLEAR;
+        Weather[] all = Weather.values();
+        double[] probs = seasonProbs(seasonIndex());
+        if (previous != null && p.nature.weatherPersistence > 0
+                && probs[previous.ordinal()] > 0 && rng.chance(p.nature.weatherPersistence)) {
+            return previous;
+        }
+        double sum = 0;
+        for (int i = 0; i < all.length && i < probs.length; i++) sum += Math.max(0, probs[i]);
+        if (sum <= 0) return Weather.CLEAR;
+        double r = rng.nextDouble() * sum;
+        for (int i = 0; i < all.length && i < probs.length; i++) {
+            r -= Math.max(0, probs[i]);
+            if (r <= 0) return all[i];
+        }
+        return Weather.CLEAR;
+    }
+
+    private double weatherEffect(double[] effect) {
+        int i = weather.ordinal();
+        return i < effect.length ? effect[i] : 0.0;
+    }
+
+    // =====================================================================
+    // World generation helpers
+    // =====================================================================
+
+    private void generateTerrain() {
+        // cheap value-noise: sum of a few random smooth waves, purely cosmetic for now
+        for (int k = 0; k < 6; k++) {
+            double fx = rng.range(0.05, 0.22);
+            double fy = rng.range(0.05, 0.22);
+            double ph = rng.range(0, Math.PI * 2);
+            double amp = rng.range(0.4, 1.0);
+            for (int y = 0; y < mapSize; y++) {
+                for (int x = 0; x < mapSize; x++) {
+                    fertility[y * mapSize + x] += amp * Math.sin(x * fx + ph) * Math.cos(y * fy + ph * 0.7);
+                }
+            }
+        }
+        double min = Double.MAX_VALUE, max = -Double.MAX_VALUE;
+        for (double v : fertility) {
+            if (v < min) min = v;
+            if (v > max) max = v;
+        }
+        double span = Math.max(1e-9, max - min);
+        for (int i = 0; i < fertility.length; i++) fertility[i] = (fertility[i] - min) / span;
+    }
+
+    private int clampCell(int v) {
+        return Math.max(1, Math.min(mapSize - 2, v));
+    }
+
+    public boolean isWater(int x, int y) {
+        return x >= 0 && y >= 0 && x < mapSize && y < mapSize && water[y * mapSize + x];
+    }
+
+    private boolean isFree(int x, int y) {
+        if (x < 1 || y < 1 || x >= mapSize - 1 || y >= mapSize - 1) return false;
+        int idx = y * mapSize + x;
+        return !occupied[x][y] && !water[idx] && !street[idx] && !plaza[idx];
+    }
+
+    /** Nearest cell where an ordinary building may stand (never on streets, the square, water or another building). */
+    private int[] findFreeCellNear(int x, int y) {
+        x = clampCell(x);
+        y = clampCell(y);
+        if (isFree(x, y)) return new int[]{x, y};
+        for (int r = 1; r < mapSize; r++) {
+            for (int dx = -r; dx <= r; dx++) {
+                for (int dy = -r; dy <= r; dy++) {
+                    if (Math.abs(dx) != r && Math.abs(dy) != r) continue;
+                    int nx = x + dx, ny = y + dy;
+                    if (isFree(nx, ny)) return new int[]{nx, ny};
+                }
+            }
+        }
+        throw new IllegalStateException("Map is full");
+    }
+
+    /**
+     * Town plan: a central paved square, a grid of gently bending earthen lanes, and house lots along them.
+     * This is a general layout rule (no scripted map): every seed gets the same kind of old county town,
+     * centred on its square, with blocks for gardens behind the street fronts.
+     */
+    private void generateTownPlan() {
+        int cx = mapSize / 2, cy = mapSize / 2;
+        int sr = Math.max(0, p.world.squareRadius);
+        for (int y = cy - sr; y <= cy + sr; y++) {
+            for (int x = cx - sr; x <= cx + sr; x++) {
+                if (x < 1 || y < 1 || x >= mapSize - 1 || y >= mapSize - 1) continue;
+                int idx = y * mapSize + x;
+                if (!water[idx]) plaza[idx] = true;
+            }
+        }
+        double limit = mapSize * p.world.townRadius;
+        double limit2 = limit * limit;
+        int g = Math.max(5, p.world.blockSize);
+        int reach = mapSize / g + 2;
+        double amp = Math.max(0.0, p.world.streetMeander);
+        // lanes running north-south (the main axis k = 0 is straight and leads into the square)
+        for (int k = -reach; k <= reach; k++) {
+            int baseX = cx + k * g;
+            if (baseX < 1 || baseX >= mapSize - 1) continue;
+            double phase = rng.range(0, Math.PI * 2);
+            double freq = rng.range(0.11, 0.18);
+            int prevX = -1;
+            for (int y = 0; y < mapSize; y++) {
+                int x = baseX + (k != 0 ? (int) Math.round(amp * Math.sin(y * freq + phase)) : 0);
+                if (x < 1 || x >= mapSize - 1) { prevX = -1; continue; }
+                double ddx = x - cx, ddy = y - cy;
+                if (ddx * ddx + ddy * ddy > limit2) { prevX = -1; continue; }
+                markStreet(x, y, limit2, cx, cy);
+                if (prevX >= 0 && prevX != x) {
+                    for (int xx = Math.min(prevX, x); xx <= Math.max(prevX, x); xx++) markStreet(xx, y, limit2, cx, cy);
+                }
+                prevX = x;
+            }
+        }
+        // lanes running west-east
+        for (int k = -reach; k <= reach; k++) {
+            int baseY = cy + k * g;
+            if (baseY < 1 || baseY >= mapSize - 1) continue;
+            double phase = rng.range(0, Math.PI * 2);
+            double freq = rng.range(0.11, 0.18);
+            int prevY = -1;
+            for (int x = 0; x < mapSize; x++) {
+                int y = baseY + (k != 0 ? (int) Math.round(amp * Math.sin(x * freq + phase)) : 0);
+                if (y < 1 || y >= mapSize - 1) { prevY = -1; continue; }
+                double ddx = x - cx, ddy = y - cy;
+                if (ddx * ddx + ddy * ddy > limit2) { prevY = -1; continue; }
+                markStreet(x, y, limit2, cx, cy);
+                if (prevY >= 0 && prevY != y) {
+                    for (int yy = Math.min(prevY, y); yy <= Math.max(prevY, y); yy++) markStreet(x, yy, limit2, cx, cy);
+                }
+                prevY = y;
+            }
+        }
+    }
+
+    private void markStreet(int x, int y, double limit2, int cx, int cy) {
+        if (x < 1 || y < 1 || x >= mapSize - 1 || y >= mapSize - 1) return;
+        double dx = x - cx, dy = y - cy;
+        if (dx * dx + dy * dy > limit2) return;
+        // the town stands on the eastern bank of the stream; the western meadow stays open
+        if (x <= riverRight[y] + 1) return;
+        int idx = y * mapSize + x;
+        if (water[idx] || plaza[idx]) return;
+        street[idx] = true;
+    }
+
+    /** A civic building on the square: preferred edge cell, else the next free square cell, else the nearest lot. */
+    private int[] placeCivic(int prefX, int prefY) {
+        prefX = clampCell(prefX);
+        prefY = clampCell(prefY);
+        if (isCivicFree(prefX, prefY)) {
+            occupied[prefX][prefY] = true;
+            return new int[]{prefX, prefY};
+        }
+        int cx = mapSize / 2, cy = mapSize / 2, r = Math.max(0, p.world.squareRadius);
+        for (int y = cy + r; y >= cy - r; y--) {
+            for (int x = cx - r; x <= cx + r; x++) {
+                if (Math.abs(x - cx) != r && Math.abs(y - cy) != r) continue; // perimeter of the square only
+                if (isCivicFree(x, y)) {
+                    occupied[x][y] = true;
+                    return new int[]{x, y};
+                }
+            }
+        }
+        int[] c = findFreeCellNear(prefX, prefY);
+        occupied[c[0]][c[1]] = true;
+        return c;
+    }
+
+    private boolean isCivicFree(int x, int y) {
+        if (x < 1 || y < 1 || x >= mapSize - 1 || y >= mapSize - 1) return false;
+        int idx = y * mapSize + x;
+        return !water[idx] && !occupied[x][y] && !street[idx];
+    }
+
+    /** Collects all empty cells that front a street, ordered from the centre outward. */
+    private void buildLotList(int cx, int cy) {
+        ArrayList<int[]> lots = new ArrayList<>();
+        for (int y = 1; y < mapSize - 1; y++) {
+            for (int x = 1; x < mapSize - 1; x++) {
+                if (x <= riverRight[y]) continue; // western bank is a meadow, not a building lot
+                if (!isFree(x, y)) continue;
+                if (!adjacentToStreet(x, y)) continue;
+                lots.add(new int[]{x, y});
+            }
+        }
+        lots.sort((a, b) -> Double.compare(lotScore(a[0], a[1], cx, cy), lotScore(b[0], b[1], cx, cy)));
+        planLots = lots.toArray(new int[0][]);
+    }
+
+    private double lotScore(int x, int y, int cx, int cy) {
+        double dx = x - cx, dy = y - cy;
+        int h = x * 374761393 + y * 668265263;
+        h = (h ^ (h >>> 13)) * 1274126177;
+        h ^= h >>> 16;
+        double noise = (h & 0xFFFF) / 65535.0;
+        return Math.sqrt(dx * dx + dy * dy) + noise * p.world.lotNoise;
+    }
+
+    private boolean adjacentToStreet(int x, int y) {
+        return street[(y + 1) * mapSize + x] || street[(y - 1) * mapSize + x]
+                || street[y * mapSize + x + 1] || street[y * mapSize + x - 1];
+    }
+
+    private boolean adjacentBuilding(int x, int y) {
+        for (int dy = -1; dy <= 1; dy++) {
+            for (int dx = -1; dx <= 1; dx++) {
+                if (dx == 0 && dy == 0) continue;
+                int nx = x + dx, ny = y + dy;
+                if (nx >= 0 && ny >= 0 && nx < mapSize && ny < mapSize && occupied[nx][ny]) return true;
+            }
+        }
+        return false;
+    }
+
+    /** Next building lot: first with a free yard around it, then any free lot (small maps may be dense). */
+    private int[] nextLot() {
+        for (int pass = 0; pass < 2; pass++) {
+            for (int i = 0; i < planLots.length; i++) {
+                int[] c = planLots[i];
+                if (!isFree(c[0], c[1])) continue;
+                if (pass == 0 && adjacentBuilding(c[0], c[1])) continue;
+                return c;
+            }
+        }
+        return null;
+    }
+
+    /** A small meandering stream on the western side of the map; its banks are greener. */
+    private void generateRiver() {
+        int width = Math.max(1, p.sim.riverWidth);
+        double phase1 = rng.range(0, Math.PI * 2);
+        double phase2 = rng.range(0, Math.PI * 2);
+        double base = mapSize * rng.range(0.14, 0.21);
+        double amp1 = mapSize * 0.05;
+        double amp2 = mapSize * 0.025;
+        for (int y = 0; y < mapSize; y++) {
+            double x = base + amp1 * Math.sin(y * 0.11 + phase1) + amp2 * Math.sin(y * 0.27 + phase2) + y * 0.055;
+            int xi = (int) Math.round(x);
+            for (int k = 0; k < width; k++) {
+                int px = xi + k;
+                if (px >= 0 && px < mapSize) water[y * mapSize + px] = true;
+            }
+        }
+        for (int y = 0; y < mapSize; y++) {
+            int right = -1;
+            for (int x = 0; x < mapSize; x++) {
+                if (water[y * mapSize + x]) right = x;
+            }
+            riverRight[y] = right;
+        }
+        // greener, more fertile banks within four cells of the water
+        for (int y = 0; y < mapSize; y++) {
+            for (int x = 0; x < mapSize; x++) {
+                int idx = y * mapSize + x;
+                if (water[idx]) continue;
+                int best = 99;
+                for (int dy = -4; dy <= 4 && best > 1; dy++) {
+                    for (int dx = -4; dx <= 4; dx++) {
+                        if (dx * dx + dy * dy > 16) continue;
+                        int nx = x + dx, ny = y + dy;
+                        if (nx < 0 || ny < 0 || nx >= mapSize || ny >= mapSize) continue;
+                        if (water[ny * mapSize + nx]) {
+                            int d = Math.abs(dx) + Math.abs(dy);
+                            if (d < best) best = d;
+                        }
+                    }
+                }
+                if (best <= 4) fertility[idx] = Math.min(1.0, fertility[idx] + 0.35 * (1.0 - best / 5.0));
+            }
+        }
+    }
+
+    private int pickChildCount(boolean couple) {
+        double r = rng.nextDouble();
+        if (couple) {
+            if (r < 0.30) return 0;
+            if (r < 0.65) return 1;
+            if (r < 0.88) return 2;
+            if (r < 0.97) return 3;
+            return 4;
+        } else {
+            if (r < 0.75) return 0;
+            if (r < 0.95) return 1;
+            if (r < 0.99) return 2;
+            return 3;
+        }
+    }
+
+    private double clamp01(double v) {
+        return v < 0 ? 0 : (v > 1 ? 1 : v);
+    }
+
+    private int bestBySkill(ArrayList<Agent> pool, boolean byKnowledge) {
+        int best = 0;
+        double bestVal = -1;
+        for (int i = 0; i < pool.size(); i++) {
+            Agent a = pool.get(i);
+            double v = byKnowledge ? a.knowledge : a.influence;
+            if (v > bestVal) { bestVal = v; best = i; }
+        }
+        return best;
+    }
+
+    private double clampNeg1To1(double v) {
+        return v < -1 ? -1 : (v > 1 ? 1 : v);
+    }
+
+    private void shuffle(ArrayList<?> list) {
+        for (int i = list.size() - 1; i > 0; i--) {
+            int j = rng.nextInt(i + 1);
+            Object tmp = list.get(i);
+            //noinspection unchecked
+            ((ArrayList<Object>) list).set(i, list.get(j));
+            //noinspection unchecked
+            ((ArrayList<Object>) list).set(j, tmp);
+        }
+    }
+
+    private Agent newAgent(boolean male, double age) {
+        Agent a = new Agent(agents.size(), seed);
+        a.male = male;
+        a.name = NameGen.fullName(rng, male);
+        a.age = age;
+        a.expectedPrice = p.market.foodPriceStart;
+        agents.add(a);
+        return a;
+    }
+
+    private Agent spawnAdult(Household hh, double hx, double hy, boolean male) {
+        Agent a = newAgent(male, rng.range(18.0, 56.0));
+        a.householdId = hh.id;
+        a.citizen = true; // founding adults are registered citizens
+        a.x = hx;
+        a.y = hy;
+        a.prevX = hx;
+        a.prevY = hy;
+        a.intellect = clamp01(rng.gaussian(0.5, 0.18));
+        a.will = clamp01(rng.gaussian(0.5, 0.18));
+        a.sociability = clamp01(rng.gaussian(0.5, 0.18));
+        a.anxiety = clamp01(rng.gaussian(0.5, 0.18));
+        a.suggestibility = clamp01(rng.gaussian(0.5, 0.18));
+        a.craft = clamp(rng.gaussian(25, 10), 0, 80);
+        a.knowledge = clamp(rng.gaussian(25, 10), 0, 80);
+        a.influence = clamp(rng.gaussian(25, 10), 0, 80);
+        a.eqAxis = clampNeg1To1(rng.gaussian(0, 0.3));
+        a.orderAxis = clampNeg1To1(rng.gaussian(0, 0.3));
+        a.tradAxis = clampNeg1To1(rng.gaussian(0, 0.3));
+        a.trust = clamp(rng.gaussian(p.social.trustStartMean, p.social.trustStartSd), 5, 95);
+        a.satiety = rng.range(70, 95);
+        a.energy = rng.range(75, 100);
+        a.health = rng.range(90, 100);
+        hh.members.add(a.id);
+        return a;
+    }
+
+    private Agent spawnChildFromModel(Household hh, double hx, double hy, Agent model, double age) {
+        boolean male = rng.chance(0.5);
+        Agent a = newAgent(male, age);
+        a.householdId = hh.id;
+        a.parentId = model.id;
+        a.x = hx;
+        a.y = hy;
+        a.prevX = hx;
+        a.prevY = hy;
+        double n = p.population.childTraitNoise;
+        a.intellect = clamp01(model.intellect + rng.gaussian(0, n));
+        a.will = clamp01(model.will + rng.gaussian(0, n));
+        a.sociability = clamp01(model.sociability + rng.gaussian(0, n));
+        a.anxiety = clamp01(model.anxiety + rng.gaussian(0, n));
+        a.suggestibility = clamp01(model.suggestibility + rng.gaussian(0, n));
+        a.craft = rng.range(2, 8);
+        a.knowledge = rng.range(2, 8);
+        a.influence = rng.range(2, 8);
+        double an = p.population.childAxisNoise;
+        a.eqAxis = clampNeg1To1(model.eqAxis + rng.gaussian(0, an));
+        a.orderAxis = clampNeg1To1(model.orderAxis + rng.gaussian(0, an));
+        a.tradAxis = clampNeg1To1(model.tradAxis + rng.gaussian(0, an));
+        a.trust = clamp(model.trust + rng.gaussian(0, 8), 1, 99);
+        a.satiety = rng.range(75, 95);
+        a.energy = rng.range(85, 100);
+        a.health = 100;
+        hh.members.add(a.id);
+        return a;
+    }
+
+    // =====================================================================
+    // Public API
+    // =====================================================================
+
+    public int tickOfDay() {
+        return (int) (tick % ticksPerDay);
+    }
+
+    public int hourOfDay() {
+        return tickOfDay() / 6;
+    }
+
+    public int currentDay() {
+        return (int) (tick / ticksPerDay);
+    }
+
+    /** Converts a whole hour (0..23) to the tick of day when it starts. */
+    public int hourToTick(int hour) {
+        return hour * ticksPerHour;
+    }
+
+    public boolean isNight(int tod) {
+        int start = hourToTick(p.utility.nightStartHour);
+        int end = hourToTick(p.utility.nightEndHour);
+        return tod >= start || tod < end;
+    }
+
+    /**
+     * Personal night window: the chronotype shifts bedtime and waking earlier (larks, negative) or later (owls,
+     * positive) by up to chronotypeShiftTicks. This is how mornings and evenings naturally stagger without schedules.
+     */
+    public boolean isNightFor(Agent a, int tod) {
+        int shift = (int) Math.round(a.rhythm() * p.utility.chronotypeShiftTicks);
+        int start = Math.floorMod(hourToTick(p.utility.nightStartHour) + shift, ticksPerDay);
+        int end = Math.floorMod(hourToTick(p.utility.nightEndHour) + shift, ticksPerDay);
+        if (start > end) return tod >= start || tod < end;
+        if (start < end) return tod >= start && tod < end;
+        return false;
+    }
+
+    /**
+     * How many ticks before the shift this resident usually leaves for work: wilful and anxious people leave earlier,
+     * calm and easy-going ones cut it fine. Derived from character, not from a schedule table.
+     */
+    int workLeadTicks(Agent a) {
+        var u = p.utility;
+        double cautious = 0.5 * (a.will + a.anxiety);
+        double f = u.leaveEarlyMinFactor + (u.leaveEarlyMaxFactor - u.leaveEarlyMinFactor) * cautious;
+        return Math.max(0, (int) Math.round(p.sim.preWorkTicks * f));
+    }
+
+    public Org orgOfShop(int index) {
+        return orgs.get(shopIds[index]);
+    }
+
+    private static int[] appendId(int[] ids, int id) {
+        int[] next = java.util.Arrays.copyOf(ids, ids.length + 1);
+        next[ids.length] = id;
+        return next;
+    }
+
+    /** Opens a municipal shop in a ready building and registers it in {@link #shopIds}. */
+    private Org openShop(Building b, double cash, double stock, double price) {
+        Org org = new Org(orgs.size(), Org.Type.SHOP, b.id);
+        org.cash = cash;
+        org.stock = stock;
+        org.price = price;
+        Params.KindParams k = p.kinds.shop;
+        org.openTick = hourToTick(k.openHour);
+        org.closeTick = hourToTick(k.closeHour);
+        // two overlapping shifts of equal length cover the trading day: [open, open + shift] and [close - shift, close]
+        int shift = k.shiftHours * ticksPerHour;
+        for (int s = 0; s < k.slots; s++) {
+
+            boolean firstShift = (s % 2 == 0);
+            int shStart = firstShift ? org.openTick : org.closeTick - shift;
+            int shEnd = firstShift ? org.openTick + shift : org.closeTick;
+            org.slots.add(new Org.Slot(org.id, "кассир", k.wagePerHour, shStart, shEnd));
+        }
+        org.vacantSlots = org.slots.size();
+        b.orgId = org.id;
+        orgs.add(org);
+        shopIds = appendId(shopIds, org.id);
+        return org;
+    }
+
+    private Org openSchool(Building b) {
+        Org org = new Org(orgs.size(), Org.Type.SCHOOL, b.id);
+        org.openTick = hourToTick(p.kinds.school.openHour);
+        org.closeTick = hourToTick(p.kinds.school.closeHour);
+        for (int s = 0; s < p.kinds.school.slots; s++) {
+            org.slots.add(new Org.Slot(org.id, "учитель", p.kinds.school.wagePerHour, org.openTick, org.closeTick));
+        }
+        org.vacantSlots = org.slots.size();
+        b.orgId = org.id;
+        orgs.add(org);
+        schoolIds = appendId(schoolIds, org.id);
+        return org;
+    }
+
+    private Org openHospital(Building b) {
+        Org org = new Org(orgs.size(), Org.Type.HEALER, b.id);
+        org.openTick = hourToTick(p.kinds.hospital.openHour);
+        org.closeTick = hourToTick(p.kinds.hospital.closeHour);
+        for (int s = 0; s < p.kinds.hospital.slots; s++) {
+            org.slots.add(new Org.Slot(org.id, "лекарь", p.kinds.hospital.wagePerHour, org.openTick, org.closeTick));
+        }
+        org.vacantSlots = org.slots.size();
+        b.orgId = org.id;
+        orgs.add(org);
+        hospitalIds = appendId(hospitalIds, org.id);
+        return org;
+    }
+
+    /** Current common price of bread (average over the municipal shops), or the starting price if there are none. */
+    public double averageShopPrice() {
+        if (shopIds.length == 0) return p.market.foodPriceStart;
+        double sum = 0;
+        for (int id : shopIds) sum += orgs.get(id).price;
+        return sum / shopIds.length;
+    }
+
+    public void runDays(int days) {
+        long end = tick + (long) days * ticksPerDay;
+        while (tick < end) step();
+    }
+
+    public void runUntilDay(int day) {
+        long end = (long) day * ticksPerDay;
+        while (tick < end) step();
+    }
+
+    // =====================================================================
+    // Tick
+    // =====================================================================
+
+    private double drawHarvestShock() {
+        double sd = p.nature.harvestShockSd;
+        if (sd <= 0) return 1.0;
+        return 1.0 + clamp(rng.gaussian(0, sd), -0.35, 0.35);
+    }
+
+    /** Farm yield multiplier over the year: 1 + amplitude * cos(...), peak at harvest day, times the year's shock. */
+    private double seasonMultiplier() {
+        double dayOfYear = currentDay() % p.sim.daysPerYear;
+        double season = p.nature.seasonAmplitude == 0 ? 1.0
+                : 1.0 + p.nature.seasonAmplitude
+                * Math.cos(2.0 * Math.PI * (dayOfYear - p.nature.seasonPeakDay) / p.sim.daysPerYear);
+        return season * harvestShock;
+    }
+
+    public void step() {
+        int tod = tickOfDay();
+        seasonNow = seasonMultiplier() * (1.0 + weatherEffect(p.nature.yieldEffect));
+
+        updateMarkets(tod);
+
+        for (int i = 0; i < agents.size(); i++) {
+            Agent a = agents.get(i);
+            if (a.alive) {
+                a.prevX = a.x;
+                a.prevY = a.y;
+                updateAgent(a, tod);
+            }
+        }
+
+        if (tick % p.social.talkEveryTicks == 0) conversations();
+
+        accumulateTickMetrics();
+
+        tick++;
+
+        if (tick % ticksPerDay == 0) endOfDay();
+    }
+
+    private void updateMarkets(int tod) {
+        // --- wholesale: shops buy food from farms in batches, keeping a cash reserve for wages.
+        //     Shops with the emptiest shelves get farm deliveries first, so a newly opened shop is not starved
+        //     while older shops sit on full shelves.
+        double wp = p.market.wholesalePrice;
+        for (int oi = 0; oi < orgs.size(); oi++) orgs.get(oi).cashierPresent = false;
+        int ns = shopIds.length;
+        if (shopOrder.length < ns) shopOrder = new int[Math.max(4, ns)];
+        for (int si = 0; si < ns; si++) shopOrder[si] = si;
+        for (int a = 1; a < ns; a++) {
+            int key = shopOrder[a];
+            double keyStock = orgs.get(shopIds[key]).stock;
+            int k = a - 1;
+            while (k >= 0 && orgs.get(shopIds[shopOrder[k]]).stock > keyStock) {
+                shopOrder[k + 1] = shopOrder[k];
+                k--;
+            }
+            shopOrder[k + 1] = key;
+        }
+        for (int a = 0; a < ns; a++) {
+            Org shop = orgs.get(shopIds[shopOrder[a]]);
+            if (shop.stock < p.market.restockHigh) {
+                for (int fi = 0; fi < farmIds.length; fi++) {
+                    if (shop.stock >= p.market.restockHigh) break;
+                    Org farm = orgs.get(farmIds[fi]);
+                    if (farm.stock <= 0) continue;
+                    double qty = Math.min(p.market.restockHigh - shop.stock, farm.stock);
+                    if (qty <= 0) break;
+                    double cost = qty * wp;
+                    shop.cash -= cost;   // state sector may run a deficit (negative cash = subsidy)
+                    farm.cash += cost;
+                    shop.stock += qty;
+                    farm.stock -= qty;
+                }
+            }
+        }
+
+        // --- market-wide price discovery once per interval (common price for the municipal shops):
+        //     stock cover in days of sales below target -> price up, above target -> price down
+        int interval = p.market.priceAdjustIntervalTicks;
+        if (interval > 0 && shopIds.length > 0 && tick > 0 && tick % interval == 0) {
+            double sold = purchasedUnits - lastSoldAtAdjust;
+            lastSoldAtAdjust = purchasedUnits;
+            double days = interval / (double) ticksPerDay;
+            double salesPerDay = sold / days;
+            double totalStock = 0;
+            for (int si = 0; si < shopIds.length; si++) totalStock += orgs.get(shopIds[si]).stock;
+            double daysOfStock = totalStock / Math.max(1e-6, salesPerDay);
+            double target = p.market.priceTargetDaysOfStock;
+            double delta = clamp((target - daysOfStock) / target, -1.0, 1.0);
+            double price = orgs.get(shopIds[0]).price * (1.0 + delta * p.market.priceAdjustRate);
+            price = clamp(price, p.market.foodPriceMin, p.market.foodPriceMax);
+            price = Math.round(price * 100.0) / 100.0;
+            for (int si = 0; si < shopIds.length; si++) orgs.get(shopIds[si]).price = price;
+        }
+    }
+
+    private void updateAgent(Agent a, int tod) {
+        updateNeeds(a, tod);
+        if (!a.alive) return;
+        if (a.task.type == TaskType.NONE) decide(a, tod);
+        processTask(a, tod);
+    }
+
+    private void updateNeeds(Agent a, int tod) {
+        boolean sleeping = a.task.type == TaskType.SLEEP && a.task.phase == Task.DOING;
+        double satDecay = p.needs.satietyDecayPerTick * (sleeping ? p.needs.sleepSatietyFactor : 1.0);
+        if (a.age < p.population.workAge) satDecay *= p.needs.childConsumptionFactor;
+        a.satiety -= satDecay;
+        if (a.satiety < 0) a.satiety = 0;
+        if (sleeping) {
+            a.energy += p.needs.sleepRestorePerTick;
+            if (a.energy > 100) a.energy = 100;
+        } else {
+            a.energy -= p.needs.energyDecayPerTick;
+            if (a.energy < 0) a.energy = 0;
+        }
+
+        if (a.satiety <= 0) {
+            a.health -= p.needs.starveDamagePerTick;
+            if (!a.starvingFlag) {
+                a.starvingFlag = true;
+                a.remember(Mem.HUNGRY, 0, tick);
+            }
+        } else {
+            a.starvingFlag = false;
+            if (a.satiety > 50 && a.health < 100 && !a.sick) {
+                a.health += p.needs.healPerTick;
+                if (a.health > 100) a.health = 100;
+            }
+        }
+        if (a.sick) {
+            a.health -= p.health.sickHealthDrainPerTick;
+            addGrievance(a, p.health.sickGrievancePerTick);
+        }
+
+        if (a.satiety < p.needs.hungryThreshold) {
+            double k = 1.0 + (p.needs.hungryThreshold - a.satiety) / Math.max(1e-9, p.needs.hungryThreshold);
+            addGrievance(a, p.needs.hungryGrievancePerTick * k);
+        }
+
+        if (!sleeping && a.energy < p.social.overworkEnergyThreshold) {
+            addGrievance(a, p.social.overworkGrievancePerTick);
+        }
+
+        if (households.get(a.householdId).homeBuilding < 0) {
+            addGrievance(a, p.social.homelessGrievancePerTick);
+        }
+
+        if (a.grievance > 0) {
+            double d = Math.min(a.grievance, p.social.grievanceDecayPerTick);
+            a.grievance -= d;
+            if (a.blame == Blame.GOVERNMENT) {
+                a.trust = Math.min(100, a.trust + d * p.social.trustGainPerGrievance);
+            }
+        }
+        if (a.grievance < 10 && a.satiety > 50) {
+            a.trust += (p.social.trustStartMean - a.trust) * p.social.trustBaselinePull;
+        }
+
+        if (a.health <= 0) {
+            if (a.satiety > 0 && a.sick) illnessDeaths++;
+            killAgent(a, a.satiety <= 0 ? DeathCause.STARVATION : DeathCause.OTHER);
+        }
+    }
+
+    /** Daily illness step: recovery, immunity, and new cases (weather, hunger, age raise the risk). */
+    private void healthStep() {
+        if (!p.health.enabled) return;
+        long sickTicks = Math.max(1L, (long) (p.health.sickDurationDays * ticksPerDay));
+        long immuneTicks = (long) (p.health.immunityDays * ticksPerDay);
+        Weather wth = weather;
+        double weatherFactor = (wth == Weather.RAIN || wth == Weather.STORM || wth == Weather.SNOW || wth == Weather.FROST)
+                ? p.health.badWeatherFactor : 1.0;
+        for (int i = 0; i < agents.size(); i++) {
+            Agent a = agents.get(i);
+            if (!a.alive) continue;
+            if (a.sick) {
+                if (tick >= a.sickUntilTick) {
+                    a.sick = false;
+                    a.immuneUntilTick = tick + immuneTicks;
+                }
+                continue;
+            }
+            if (tick < a.immuneUntilTick) continue;
+            double risk = p.health.fallIllPerDay * weatherFactor;
+            if (a.satiety < SICK_HUNGRY_SATIETY) risk *= p.health.hungryFactor;
+            if (a.age < SICK_CHILD_AGE) risk *= p.health.childFactor;
+            if (a.age > SICK_ELDER_AGE) risk *= p.health.elderFactor;
+            if (a.rng.chance(risk)) {
+                a.sick = true;
+                a.sickUntilTick = tick + sickTicks;
+                illnessCases++;
+            }
+        }
+    }
+
+    private void addGrievance(Agent a, double delta) {
+        if (delta <= 0) return;
+        double before = a.grievance;
+        double after = before + delta;
+        if (after > 100) after = 100;
+        a.grievance = after;
+        double actual = after - before;
+        if (actual > 0 && a.blame == Blame.GOVERNMENT) {
+            a.trust -= actual * p.social.trustLossPerGrievance;
+            if (a.trust < 0) a.trust = 0;
+        }
+    }
+
+    // =====================================================================
+    // Task processing
+    // =====================================================================
+
+    private void processTask(Agent a, int tod) {
+        Task t = a.task;
+        switch (t.type) {
+            case SLEEP -> processSleep(a, t, tod);
+            case EAT -> processEat(a, t);
+            case BUY -> processBuy(a, t);
+            case WORK -> processWork(a, t, tod);
+            case FIND_JOB -> processFindJob(a, t, tod);
+            case IDLE -> processIdle(a, t);
+            case STROLL -> processStroll(a, t);
+            case SCHOOL -> processSchool(a, t, tod);
+            case REGISTER -> processRegister(a, t, tod);
+            case HEAL -> processHeal(a, t, tod);
+            default -> { }
+        }
+    }
+
+    /** A schoolchild walks to school, waits for the opening and learns while a teacher is on duty. */
+    private void processSchool(Agent a, Task t, int tod) {
+        Org school = orgs.get(t.orgId);
+        Building b = buildings.get(school.buildingId);
+        if (t.phase == Task.MOVING) {
+            a.placeId = -1;
+            if (moveToward(a, b.centerX(), b.centerY())) {
+                t.phase = Task.DOING;
+                a.placeId = school.buildingId;
+            }
+            return;
+        }
+        if (t.phase != Task.DOING) return;
+        if (tod >= school.closeTick) { finishTask(a); return; }
+        if (tod < school.openTick) return; // waits at school for the lessons to start
+        Agent teacher = onDutyStaff(school);
+        if (teacher != null) {
+            double tSkill = 0.6 + 0.4 * clamp01(teacher.knowledge / 100.0);
+            double pSkill = 0.6 + 0.4 * a.intellect;
+            a.knowledge = Math.min(100, a.knowledge + p.population.schoolLearnPerTick * tSkill * pSkill);
+            double rate = p.population.teacherBeliefInfluence;
+            a.eqAxis = clampNeg1To1(a.eqAxis + rate * (teacher.eqAxis - a.eqAxis));
+            a.orderAxis = clampNeg1To1(a.orderAxis + rate * (teacher.orderAxis - a.orderAxis));
+            a.tradAxis = clampNeg1To1(a.tradAxis + rate * (teacher.tradAxis - a.tradAxis));
+            schoolTicks++;
+        }
+    }
+
+    /** An adult comes to the town hall; while a clerk is on duty he pays the fee and becomes a citizen. */
+    private void processRegister(Agent a, Task t, int tod) {
+        Org hall = orgs.get(t.orgId);
+        Building b = buildings.get(hall.buildingId);
+        Household hh = households.get(a.householdId);
+        if (t.phase == Task.MOVING) {
+            a.placeId = -1;
+            if (moveToward(a, b.centerX(), b.centerY())) {
+                if (tod < hall.openTick || tod >= hall.closeTick || !staffOnDuty(hall)
+                        || hh.money < p.population.registrationFee) {
+                    finishTask(a);
+                    return;
+                }
+                hh.money -= p.population.registrationFee;
+                treasury += p.population.registrationFee;
+                a.placeId = hall.buildingId;
+                t.phase = Task.DOING;
+                t.timer = p.population.registrationTicks;
+            }
+            return;
+        }
+        if (t.phase == Task.DOING) {
+            t.timer--;
+            if (t.timer <= 0) {
+                if (staffOnDuty(hall)) {
+                    a.citizen = true;
+                    registrations++;
+                    a.remember(Mem.REGISTERED, 0, tick);
+                    a.grievance = Math.max(0, a.grievance - 2.0);
+                }
+                finishTask(a);
+            }
+        }
+    }
+
+    /** A sick resident goes to the hospital; while a doctor is on duty he pays the fee and is treated. */
+    private void processHeal(Agent a, Task t, int tod) {
+        Org hosp = orgs.get(t.orgId);
+        Building b = buildings.get(hosp.buildingId);
+        Household hh = households.get(a.householdId);
+        if (t.phase == Task.MOVING) {
+            a.placeId = -1;
+            if (moveToward(a, b.centerX(), b.centerY())) {
+                if (!a.sick || tod < hosp.openTick || tod >= hosp.closeTick || !staffOnDuty(hosp)
+                        || hh.money < p.kinds.hospital.fee) {
+                    finishTask(a);
+                    return;
+                }
+                hh.money -= p.kinds.hospital.fee;
+                hosp.cash += p.kinds.hospital.fee;
+                treatmentFees += p.kinds.hospital.fee;
+                a.placeId = hosp.buildingId;
+                t.phase = Task.DOING;
+                t.timer = Math.max(1, p.kinds.hospital.serviceTicks);
+            }
+            return;
+        }
+        if (t.phase == Task.DOING) {
+            t.timer--;
+            if (t.timer <= 0) {
+                if (a.sick && staffOnDuty(hosp)) {
+                    a.sick = false;
+                    a.immuneUntilTick = tick + (long) (p.health.immunityDays * ticksPerDay);
+                    a.health = Math.min(100.0, a.health + p.kinds.hospital.restore);
+                    a.grievance = Math.max(0.0, a.grievance - 3.0);
+                    a.remember(Mem.HEALED, 0, tick);
+                    healedCases++;
+                }
+                finishTask(a);
+            }
+        }
+    }
+
+    private boolean moveToward(Agent a, double tx, double ty) {
+        double dx = tx - a.x;
+        double dy = ty - a.y;
+        double d2 = dx * dx + dy * dy;
+        double step = p.sim.walkCellsPerTick * terrainSpeedAt(a.x, a.y);
+        double oldX = a.x, oldY = a.y;
+        if (d2 <= step * step) {
+            a.x = tx;
+            a.y = ty;
+            stampWear(oldX, oldY, tx, ty);
+            return true;
+        }
+        double inv = step / Math.sqrt(d2);
+        a.x += dx * inv;
+        a.y += dy * inv;
+        stampWear(oldX, oldY, a.x, a.y);
+        return false;
+    }
+
+    /** Walking speed on a cell: worn paths speed you up, the stream slows you down. */
+    private double terrainSpeedAt(double x, double y) {
+        int cx = (int) Math.floor(x), cy = (int) Math.floor(y);
+        if (cx < 0 || cy < 0 || cx >= mapSize || cy >= mapSize) return 1.0;
+        int idx = cy * mapSize + cx;
+        double f = 1.0;
+        if (p.sim.roadWear > 0) {
+            f += p.sim.pathSpeedBonus * clamp(wear[idx] / p.sim.roadWear, 0.0, 1.0);
+        }
+        if (street[idx]) f += p.sim.streetSpeedBonus;
+        if (water[idx]) f *= p.sim.waterSpeedFactor;
+        int wi = weather.ordinal();
+        if (wi < p.nature.walkFactor.length) f *= p.nature.walkFactor[wi];
+        return f;
+    }
+
+    /** Every footstep wears the ground a little: the busiest routes turn into visible dirt paths. */
+    private void stampWear(double x0, double y0, double x1, double y1) {
+        double amount = p.sim.pathWearPerTick;
+        if (amount <= 0) return;
+        // a longer step crosses several cells: sample the route about once per cell so trails stay continuous
+        double dist = Math.sqrt((x1 - x0) * (x1 - x0) + (y1 - y0) * (y1 - y0));
+        int samples = Math.max(2, (int) Math.ceil(dist) + 1);
+        float share = (float) (amount / samples);
+        for (int k = 0; k < samples; k++) {
+            double t = k / (double) (samples - 1);
+            int cx = (int) Math.floor(x0 + (x1 - x0) * t);
+            int cy = (int) Math.floor(y0 + (y1 - y0) * t);
+            if (cx >= 0 && cy >= 0 && cx < mapSize && cy < mapSize) {
+                int idx = cy * mapSize + cx;
+                if (!water[idx]) wear[idx] += share;
+            }
+        }
+    }
+
+    private void finishTask(Agent a) {
+        a.task.reset();
+        a.placeId = -1;
+    }
+
+    private void processSleep(Agent a, Task t, int tod) {
+        int home = households.get(a.householdId).homeBuilding;
+        if (home < 0) {
+            // no roof: sleeps rough right where he is
+            if (t.phase == Task.MOVING) {
+                t.phase = Task.DOING;
+                a.placeId = -1;
+            } else if (a.energy >= p.needs.sleepWakeEnergy && !isNightFor(a, tod)) {
+                finishTask(a);
+            }
+            return;
+        }
+        Building b = buildings.get(home);
+        if (t.phase == Task.MOVING) {
+            a.placeId = -1;
+            if (moveToward(a, b.centerX(), b.centerY())) {
+                t.phase = Task.DOING;
+                a.placeId = home;
+            }
+        } else if (t.phase == Task.DOING) {
+            if (a.energy >= p.needs.sleepWakeEnergy && !isNightFor(a, tod)) {
+                finishTask(a);
+            }
+        }
+    }
+
+    private void processEat(Agent a, Task t) {
+        Household hh = households.get(a.householdId);
+        int homeId = hh.homeBuilding;
+        if (homeId < 0) {
+            // homeless: eats from the family stock right where he is
+            if (t.phase == Task.MOVING) {
+                if (hh.food >= 1.0) {
+                    hh.food -= 1.0;
+                    consumedFood += 1.0;
+                    t.phase = Task.DOING;
+                    t.timer = p.needs.eatTicks;
+                    a.placeId = -1;
+                } else {
+                    finishTask(a);
+                }
+            } else if (t.phase == Task.DOING) {
+                t.timer--;
+                if (t.timer <= 0) {
+                    a.satiety = Math.min(100, a.satiety + p.needs.mealSatiety);
+                    meals++;
+                    a.remember(Mem.ATE, 0, tick);
+                    finishTask(a);
+                }
+            }
+            return;
+        }
+        Building b = buildings.get(homeId);
+        if (t.phase == Task.MOVING) {
+            a.placeId = -1;
+            if (moveToward(a, b.centerX(), b.centerY())) {
+                if (hh.food >= 1.0) {
+                    hh.food -= 1.0;
+                    consumedFood += 1.0;
+                    t.phase = Task.DOING;
+                    t.timer = p.needs.eatTicks;
+                    a.placeId = homeId;
+                } else {
+                    finishTask(a);
+                }
+            }
+        } else if (t.phase == Task.DOING) {
+            t.timer--;
+            if (t.timer <= 0) {
+                a.satiety = Math.min(100, a.satiety + p.needs.mealSatiety);
+                meals++;
+                a.remember(Mem.ATE, 0, tick);
+                finishTask(a);
+            }
+        }
+    }
+
+    /** How many ticks a buyer is ready to stand in the queue: wilful people wait longer. */
+    private int patienceFor(Agent a) {
+        var m = p.market;
+        return (int) Math.max(1, Math.round(m.queuePatienceTicks * (1.0 - m.queuePatienceSpread / 2.0 + m.queuePatienceSpread * a.will)));
+    }
+
+    private void processBuy(Agent a, Task t) {
+        Org shop = orgs.get(t.orgId);
+        Building b = buildings.get(shop.buildingId);
+        if (t.phase == Task.MOVING) {
+            a.placeId = -1;
+            if (moveToward(a, b.centerX(), b.centerY())) {
+                if (shop.stock < 1.0) {
+                    stockouts++;
+                    addGrievance(a, p.social.grievanceStockout);
+                    a.remember(Mem.EMPTY_SHELF, 0, tick);
+                    finishTask(a);
+                } else {
+                    shop.queue.addLast(a.id);
+                    a.inQueue = true;
+                    a.placeId = shop.buildingId;
+                    t.phase = Task.WAITING;
+                    t.patience = patienceFor(a);
+                }
+            }
+        } else if (t.phase == Task.WAITING) {
+            t.patience--;
+            if (t.patience <= 0) {
+                if (shop.queue.remove(a.id)) {
+                    a.inQueue = false;
+                    giveups++;
+                    addGrievance(a, p.social.grievanceGiveUp);
+                    a.remember(Mem.GAVE_UP_QUEUE, 0, tick);
+                    finishTask(a);
+                }
+            }
+        }
+        // IN_SERVICE: completed by the cashier in completeSale()
+    }
+
+    private void processWork(Agent a, Task t, int tod) {
+        Org org = orgs.get(t.orgId);
+        Building b = buildings.get(org.buildingId);
+        int shiftStart;
+        int shiftEnd;
+        if (a.jobSlot >= 0 && a.jobSlot < org.slots.size()) {
+            Org.Slot slot = org.slots.get(a.jobSlot);
+            shiftStart = slot.shiftStartTick;
+            shiftEnd = slot.shiftEndTick;
+        } else {
+            shiftStart = org.openTick;
+            shiftEnd = org.closeTick;
+        }
+
+        if (t.phase == Task.MOVING) {
+            a.placeId = -1;
+            if (moveToward(a, b.centerX(), b.centerY())) {
+                if (tod >= shiftEnd) {
+                    finishTask(a);
+                    return;
+                }
+                t.phase = Task.DOING;
+                a.placeId = org.buildingId;
+            }
+            return;
+        }
+        if (t.phase != Task.DOING) return;
+
+        boolean isShop = org.type == Org.Type.SHOP;
+
+        // after the shift: farm workers leave at once, cashiers first finish the customer in hand
+        if (tod >= shiftEnd && !(isShop && a.servingBuyerId >= 0)) {
+            finishTask(a);
+            return;
+        }
+
+        if (tod >= shiftStart) {
+            if (isShop) {
+                // customers are served only while the shop is open (cashiers may shop before/after shift)
+                if (tod >= org.openTick && tod < org.closeTick) {
+                    org.cashierPresent = true;
+                    double sf = 0.5 * (a.knowledge / 100.0) + 0.5 * (a.influence / 100.0);
+                    double speed = p.kinds.shop.skillBase + p.kinds.shop.skillSlope * sf;
+                    double budget = minutesPerTick * speed;
+                    double cost = p.kinds.shop.serviceMinutes;
+                    if (a.servingBuyerId < 0) pickNextBuyer(org, a);
+                    while (a.servingBuyerId >= 0 && budget >= cost) {
+                        budget -= cost;
+                        completeSale(org, a);
+                        if (tod >= org.closeTick) break; // do not take new customers after closing
+                        pickNextBuyer(org, a);
+                    }
+                }
+                payWage(org, a, p.kinds.shop.wagePerHour * hoursPerTick);
+                double gain = p.market.skillGainPerHour * hoursPerTick;
+                a.knowledge = Math.min(100, a.knowledge + gain * 0.5);
+                a.influence = Math.min(100, a.influence + gain * 0.5);
+                a.craft = Math.min(100, a.craft + gain * 0.2);
+            } else if (org.type == Org.Type.FARM) {
+                if (tod >= org.openTick) {
+                    double sf = p.kinds.farm.skillBase + p.kinds.farm.skillSlope * clamp01(a.craft / 100.0);
+                    double produce = p.kinds.farm.yieldPerWorkerHour * hoursPerTick * sf * seasonNow;
+                    org.stock += produce;
+                    producedFood += produce;
+                    payWage(org, a, p.kinds.farm.wagePerHour * hoursPerTick);
+                    a.craft = Math.min(100, a.craft + p.market.skillGainPerHour * hoursPerTick);
+                }
+            } else if (org.type == Org.Type.BUILDER) {
+                // builders' brigade: raises the site it is attached to, paid from the site's municipal cash
+                if (tod >= org.openTick) {
+                    Building site = buildings.get(org.buildingId);
+                    if (site.type != Building.Type.CONSTRUCTION) {
+                        finishTask(a);
+                        return;
+                    }
+                    org.cashierPresent = true;
+                    payWage(org, a, p.kinds.builders.wagePerHour * hoursPerTick);
+                    double speed = p.kinds.builders.skillBase
+                            + p.kinds.builders.skillSlope * clamp01(a.craft / 100.0);
+                    site.progress += (speed * hoursPerTick) / Math.max(1e-9, site.workHours(p));
+                    double gain = p.market.skillGainPerHour * hoursPerTick;
+                    a.craft = Math.min(100, a.craft + gain);
+                    a.knowledge = Math.min(100, a.knowledge + gain * 0.25);
+                    if (site.progress >= 1.0) completeSite(site);
+                }
+            } else {
+                // SCHOOL teachers, ADMIN clerks and HEALER doctors: on duty, paid, slowly grow their skills
+                if (tod >= org.openTick) {
+                    org.cashierPresent = true;
+                    double w = org.slots.get(a.jobSlot).wagePerHour * hoursPerTick;
+                    payWage(org, a, w);
+                    double gain = p.market.skillGainPerHour * hoursPerTick;
+                    if (org.type == Org.Type.SCHOOL || org.type == Org.Type.HEALER) {
+                        a.knowledge = Math.min(100, a.knowledge + gain);
+                        a.influence = Math.min(100, a.influence + gain * 0.5);
+                    } else {
+                        a.influence = Math.min(100, a.influence + gain);
+                        a.knowledge = Math.min(100, a.knowledge + gain * 0.5);
+                    }
+                }
+            }
+        }
+
+        if (tod >= shiftEnd && !(isShop && a.servingBuyerId >= 0)) finishTask(a);
+    }
+
+    /** Is at least one employee of this organization on duty right now (independent of the agent iteration order)? */
+    private boolean staffOnDuty(Org org) {
+        for (int k = 0; k < org.slots.size(); k++) {
+            Org.Slot sl = org.slots.get(k);
+            if (sl.workerId < 0) continue;
+            Agent w = agents.get(sl.workerId);
+            if (w.alive && w.task.type == TaskType.WORK && w.task.orgId == org.id && w.task.phase == Task.DOING) return true;
+        }
+        return false;
+    }
+
+    private Agent onDutyStaff(Org org) {
+        for (int k = 0; k < org.slots.size(); k++) {
+            Org.Slot sl = org.slots.get(k);
+            if (sl.workerId < 0) continue;
+            Agent w = agents.get(sl.workerId);
+            if (w.alive && w.task.type == TaskType.WORK && w.task.orgId == org.id && w.task.phase == Task.DOING) return w;
+        }
+        return null;
+    }
+
+    private void payWage(Org org, Agent a, double amount) {
+        // Wages are always paid in full: income tax goes to the treasury, the rest to the household.
+        // A negative organization balance is settled with the treasury at the end of the day.
+        double tax = amount * p.fiscal.taxRate;
+        Household hh = households.get(a.householdId);
+        org.cash -= amount;
+        hh.money += amount - tax;
+        treasury += tax;
+        taxesCollected += tax;
+    }
+
+    private void pickNextBuyer(Org org, Agent cashier) {
+        while (!org.queue.isEmpty()) {
+            int bid = org.queue.pollFirst();
+            Agent buyer = agents.get(bid);
+            if (buyer.alive && buyer.task.type == TaskType.BUY && buyer.task.phase == Task.WAITING) {
+                buyer.task.phase = Task.IN_SERVICE;
+                buyer.task.cashierId = cashier.id;
+                cashier.servingBuyerId = bid;
+                return;
+            }
+        }
+    }
+
+    private void completeSale(Org org, Agent cashier) {
+        int bid = cashier.servingBuyerId;
+        cashier.servingBuyerId = -1;
+        if (bid < 0) return;
+        Agent buyer = agents.get(bid);
+        buyer.inQueue = false;
+        buyer.task.cashierId = -1;
+        if (!buyer.alive || buyer.task.type != TaskType.BUY) return;
+
+        Household hh = households.get(buyer.householdId);
+        int want = buyer.task.qty;
+        int affordable = (int) Math.floor(hh.money / org.price + 1e-9);
+        int avail = (int) Math.floor(org.stock + 1e-9);
+        int qty = Math.min(want, Math.min(affordable, avail));
+        if (qty <= 0) {
+            if (avail <= 0) {
+                stockouts++;
+                addGrievance(buyer, p.social.grievanceStockout);
+            } else {
+                addGrievance(buyer, p.social.grievanceCantAfford);
+            }
+            finishTask(buyer);
+            return;
+        }
+        double cost = qty * org.price;
+        hh.money -= cost;
+        if (hh.money < 0) hh.money = 0;
+        org.cash += cost;
+        org.stock -= qty;
+        if (org.stock < 0) org.stock = 0;
+        hh.food += qty;
+        purchases++;
+        purchasedUnits += qty;
+        buyer.remember(Mem.BOUGHT, qty, tick);
+
+        // price shock: paying more than the buyer got used to makes him aggrieved, then he adapts
+        double expected = buyer.expectedPrice;
+        if (expected > 0.01) {
+            double shock = (org.price - expected) / expected;
+            if (shock > 0) addGrievance(buyer, p.social.priceShockGrievance * shock * 10.0);
+        }
+        buyer.expectedPrice = expected + (org.price - expected) * p.social.priceExpectationAdapt;
+
+        finishTask(buyer);
+    }
+
+    private void processFindJob(Agent a, Task t, int tod) {
+        Org org = orgs.get(t.orgId);
+        Building b = buildings.get(org.buildingId);
+        if (t.phase == Task.MOVING) {
+            a.placeId = -1;
+            if (moveToward(a, b.centerX(), b.centerY())) {
+                a.placeId = org.buildingId;
+                int slot = -1;
+                for (int i = 0; i < org.slots.size(); i++) {
+                    Org.Slot sl = org.slots.get(i);
+                    if (sl.workerId < 0 && tod < sl.shiftEndTick) {
+                        slot = i;
+                        break;
+                    }
+                }
+                if (slot >= 0) {
+                    unassignJob(a);
+                    assignJob(a, org, slot);
+                    hires++;
+                    a.remember(Mem.GOT_JOB, 0, tick);
+                }
+                finishTask(a);
+            }
+        }
+    }
+
+    /** A stroll: walk to the chosen pleasant spot (square or tree) and linger there in the open air. */
+    private void processStroll(Agent a, Task t) {
+        if (t.phase == Task.MOVING) {
+            a.placeId = -1;
+            if (moveToward(a, t.tx, t.ty)) {
+                t.phase = Task.DOING;
+                t.timer = p.utility.idleTicks;
+            }
+        } else if (t.phase == Task.DOING) {
+            wanderIdle(a, t);
+            t.timer--;
+            if (t.timer <= 0) finishTask(a);
+        }
+    }
+
+    /** Resting at home (or where a homeless person sits): idle for a while, fidgeting around the anchor. */
+    private void processIdle(Agent a, Task t) {
+        int home = households.get(a.householdId).homeBuilding;
+        if (home < 0) {
+            // homeless: rests where he is
+            if (t.phase == Task.MOVING) {
+                t.phase = Task.DOING;
+                t.timer = p.utility.idleTicks;
+                a.placeId = -1;
+            } else if (t.phase == Task.DOING) {
+                wanderIdle(a, t);
+                t.timer--;
+                if (t.timer <= 0) finishTask(a);
+            }
+            return;
+        }
+        Building b = buildings.get(home);
+        if (t.phase == Task.MOVING) {
+            a.placeId = -1;
+            if (moveToward(a, b.centerX(), b.centerY())) {
+                t.phase = Task.DOING;
+                t.timer = p.utility.idleTicks;
+                a.placeId = home;
+            }
+        } else if (t.phase == Task.DOING) {
+            wanderIdle(a, t);
+            t.timer--;
+            if (t.timer <= 0) finishTask(a);
+        }
+    }
+
+    /**
+     * Everyday fidgeting: while resting, a resident now and then picks a tiny new spot around the anchor
+     * (home centre or the place where a homeless person sits) and shuffles there. General random walk rule.
+     */
+    private void wanderIdle(Agent a, Task t) {
+        if (p.sim.wanderRadius <= 0 || p.sim.wanderChancePerTick <= 0) return;
+        if (!a.rng.chance(p.sim.wanderChancePerTick)) return;
+        double ang = a.rng.range(0.0, Math.PI * 2.0);
+        double rad = a.rng.range(0.25, 1.0) * p.sim.wanderRadius;
+        moveToward(a, t.tx + Math.cos(ang) * rad, t.ty + Math.sin(ang) * rad);
+    }
+
+    private void assignJob(Agent a, Org org, int slotIdx) {
+        if (a.jobOrg >= 0) return;
+        Org.Slot slot = org.slots.get(slotIdx);
+        slot.workerId = a.id;
+        org.vacantSlots = Math.max(0, org.vacantSlots - 1);
+        a.jobOrg = org.id;
+        a.jobSlot = slotIdx;
+    }
+
+    private void unassignJob(Agent a) {
+        if (a.jobOrg < 0) return;
+        Org old = orgs.get(a.jobOrg);
+        if (a.jobSlot >= 0 && a.jobSlot < old.slots.size()) {
+            Org.Slot sl = old.slots.get(a.jobSlot);
+            if (sl.workerId == a.id) {
+                sl.workerId = -1;
+                old.vacantSlots++;
+            }
+        }
+        a.jobOrg = -1;
+        a.jobSlot = -1;
+    }
+
+    /** Best wage among vacant slots of the org whose shift is open now; -1 if none. O(1) for farms. */
+    private double bestVacantWage(Org org, int tod, int leadTicks) {
+        if (org.vacantSlots <= 0) return -1;
+        if (org.type == Org.Type.FARM || org.type == Org.Type.BUILDER) {
+            Org.Slot s0 = org.slots.get(0);
+            if (tod < s0.shiftStartTick - leadTicks || tod >= s0.shiftEndTick) return -1;
+            return s0.wagePerHour;
+        }
+        double best = -1;
+        for (int k = 0; k < org.slots.size(); k++) {
+            Org.Slot sl = org.slots.get(k);
+            if (sl.workerId >= 0) continue;
+            if (tod < sl.shiftStartTick - leadTicks || tod >= sl.shiftEndTick) continue;
+            if (sl.wagePerHour > best) best = sl.wagePerHour;
+        }
+        return best;
+    }
+
+    // =====================================================================
+    // Decision making (utility based, no schedules)
+    // =====================================================================
+
+    /** Only registered citizens (or minors of working age) may take a formal job. */
+    private boolean canTakeJob(Agent a) {
+        return a.citizen || a.age < p.population.adultAge;
+    }
+
+    /** Nearest open organization of the given list (schools, hospitals, town halls may be several now). */
+    private Org nearestOpenOrg(int[] orgIds, double x, double y, int tod, boolean needDuty) {
+        Org best = null;
+        double bestD = Double.MAX_VALUE;
+        for (int k = 0; k < orgIds.length; k++) {
+            Org o = orgs.get(orgIds[k]);
+            if (!o.isOpen(tod)) continue;
+            if (needDuty && !staffOnDuty(o)) continue;
+            Building b = buildings.get(o.buildingId);
+            double dx = b.centerX() - x, dy = b.centerY() - y;
+            double d = dx * dx + dy * dy;
+            if (d < bestD) { bestD = d; best = o; }
+        }
+        return best;
+    }
+
+    /** How pleasant the home surroundings are, 0..1: the comfort of a lit and/or green home (0.2 without a home). */
+    private double homeAmenity(Agent a) {
+        Household hh = households.get(a.householdId);
+        if (hh.homeBuilding < 0) return HOMELESS_AMENITY;
+        return comfortOf(buildings.get(hh.homeBuilding));
+    }
+
+    /**
+     * A pleasant spot for a stroll: under a grown tree nearby (most strolls if any exists) or on the paved square
+     * around the flowerbed. Randomised per stroll so people spread around instead of standing on one point.
+     */
+    private double[] pickStrollSpot(Agent a) {
+        double mature = p.town.treeMatureGrowth;
+        double bestD = Double.MAX_VALUE;
+        Building tree = null;
+        for (int i = 0; i < buildings.size(); i++) {
+            Building b = buildings.get(i);
+            if (b.type != Building.Type.TREE || b.growth < mature) continue;
+            double dx = b.centerX() - a.x, dy = b.centerY() - a.y;
+            double d = dx * dx + dy * dy;
+            if (d < bestD) { bestD = d; tree = b; }
+        }
+        if (tree != null && a.rng.chance(STROLL_TREE_CHANCE)) {
+            double ang = a.rng.range(0.0, Math.PI * 2.0);
+            double rad = a.rng.range(STROLL_TREE_RADIUS_MIN, STROLL_TREE_RADIUS_MAX);
+            return new double[]{tree.x + 0.5 + Math.cos(ang) * rad, tree.y + 0.5 + Math.sin(ang) * rad};
+        }
+        double ang = a.rng.range(0.0, Math.PI * 2.0);
+        double rad = a.rng.range(STROLL_SQUARE_RADIUS_MIN, STROLL_SQUARE_RADIUS_MAX);
+        return new double[]{mapSize / 2 + 0.5 + Math.cos(ang) * rad, mapSize / 2 + 0.5 + Math.sin(ang) * rad};
+    }
+
+    private void decide(Agent a, int tod) {
+        Choice c = this.choice;
+        c.reset();
+        Household hh = households.get(a.householdId);
+        int homeId = hh.homeBuilding;
+        double homeX, homeY;
+        if (homeId >= 0) {
+            Building home = buildings.get(homeId);
+            homeX = home.centerX();
+            homeY = home.centerY();
+        } else {
+            // homeless: sleeps, eats and idles right where he is
+            homeX = a.x;
+            homeY = a.y;
+        }
+        double noise = p.sim.decisionNoise;
+        double needMoney = clamp((p.utility.desiredMoney - hh.money) / p.utility.desiredMoney, 0, 1) * 100.0;
+        boolean workingAge = a.age >= p.population.workAge;
+        boolean night = isNightFor(a, tod);
+        int lead = workLeadTicks(a);
+
+        // --- SLEEP (at night, or during the day only when really exhausted; the ill rest at home to recover)
+        double sickPenalty = a.sick ? p.health.sickWorkPenalty : 0.0;
+        if (night || a.energy < p.utility.sleepMinEnergy || a.sick) {
+            double sleepScore = p.utility.wSleep * (100.0 - a.energy) + (night ? p.utility.nightSleepBonus : 0.0)
+                    + (a.sick ? p.health.sickRestBonus : 0.0);
+            c.offer(a.rng, noise, TaskType.SLEEP, -1, homeX, homeY, 0, 0, 0, sleepScore);
+        }
+
+        // --- EAT at home
+        if (hh.food >= 1.0 && a.satiety < p.utility.eatMaxSatiety) {
+            double s = p.utility.wEat * (100.0 - a.satiety)
+                    + p.utility.wEatHungerBonus * (p.utility.eatMaxSatiety - a.satiety)
+                    + (a.satiety < p.needs.hungryThreshold ? p.utility.urgentEatBonus : 0.0);
+            c.offer(a.rng, noise, TaskType.EAT, -1, homeX, homeY, 0, 0, 0, s);
+        }
+
+        // --- SCHOOL: children go to the nearest school that is still open for lessons
+        if (!workingAge && a.age >= p.population.schoolAgeMin && a.age < p.population.workAge
+                && schoolIds.length > 0 && a.energy > p.utility.minWorkEnergy) {
+            Org school = null;
+            double bestD = Double.MAX_VALUE;
+            for (int si = 0; si < schoolIds.length; si++) {
+                Org sc = orgs.get(schoolIds[si]);
+                if (!(tod >= sc.openTick - lead && tod < sc.closeTick)) continue;
+                Building sb = buildings.get(sc.buildingId);
+                double dx = sb.centerX() - a.x, dy = sb.centerY() - a.y;
+                double d = dx * dx + dy * dy;
+                if (d < bestD) { bestD = d; school = sc; }
+            }
+            if (school != null) {
+                Building sb = buildings.get(school.buildingId);
+                c.offer(a.rng, noise, TaskType.SCHOOL, school.id, sb.centerX(), sb.centerY(), 0, 0, 0,
+                        p.utility.schoolDesire - sickPenalty);
+            }
+        }
+
+        // --- REGISTER: adults without a citizen stamp go to the nearest open town hall
+        if (a.age >= p.population.adultAge && !a.citizen && townHallIds.length > 0 && a.energy > p.utility.minWorkEnergy
+                && hh.money >= p.population.registrationFee) {
+            Org hall = nearestOpenOrg(townHallIds, a.x, a.y, tod, false);
+            if (hall != null) {
+                double s = p.utility.registerDesire + (a.jobOrg < 0 ? REGISTER_UNEMPLOYED_BONUS : 0.0) - sickPenalty;
+                Building hb = buildings.get(hall.buildingId);
+                c.offer(a.rng, noise, TaskType.REGISTER, hall.id, hb.centerX(), hb.centerY(), 0, 0, 0, s);
+            }
+        }
+
+        // --- HEAL: a sick resident with money goes to the nearest hospital with a doctor on duty
+        if (a.sick && hospitalIds.length > 0 && a.energy > p.utility.minWorkEnergy && hh.money >= p.kinds.hospital.fee) {
+            Org hosp = nearestOpenOrg(hospitalIds, a.x, a.y, tod, true);
+            if (hosp != null) {
+                double s = p.utility.healDesire + (a.health < HEAL_LOW_HEALTH ? HEAL_LOW_HEALTH_BONUS : 0.0);
+                Building hb = buildings.get(hosp.buildingId);
+                c.offer(a.rng, noise, TaskType.HEAL, hosp.id, hb.centerX(), hb.centerY(), 0, 0, 0, s);
+            }
+        }
+
+        // --- BUY food in an open shop
+        if (workingAge && (a.satiety < p.utility.eatMaxSatiety || hh.food < p.utility.targetFoodStock)) {
+            int bestShop = -1;
+            int bestQty = 0;
+            double bestPrice = 0;
+            double bestShopScore = -Double.MAX_VALUE;
+            double bestDist = 0;
+            for (int si = 0; si < shopIds.length; si++) {
+                Org shop = orgs.get(shopIds[si]);
+                if (!shop.isOpen(tod)) continue;
+                if (shop.stock < 1.0) continue;
+                double price = shop.price;
+                if (hh.money < price) continue;
+                int want = (int) Math.ceil(p.utility.targetFoodStock - hh.food);
+                if (want < 1) want = 1;
+                if (want > p.sim.maxBuyQty) want = p.sim.maxBuyQty;
+                int afford = (int) Math.floor(hh.money / price + 1e-9);
+                int avail = (int) Math.floor(shop.stock + 1e-9);
+                int qty = Math.min(want, Math.min(afford, avail));
+                if (qty < 1) continue;
+                Building sb = buildings.get(shop.buildingId);
+                double ddx = sb.centerX() - a.x, ddy = sb.centerY() - a.y;
+                double dist = Math.sqrt(ddx * ddx + ddy * ddy);
+                double shopScore = -(price * qty) * p.utility.wPriceAversion * PRICE_AVERSION_SCALE
+                        / Math.max(PRICE_AVERSION_FLOOR, hh.money)
+                        - p.utility.wDistance * dist
+                        - p.utility.wQueue * shop.queue.size();
+                if (shopScore > bestShopScore) {
+                    bestShopScore = shopScore;
+                    bestShop = shop.id;
+                    bestQty = qty;
+                    bestPrice = price;
+                    bestDist = dist;
+                }
+            }
+            if (bestShop >= 0) {
+                double needFactor = hh.food >= 1.0 ? p.utility.buyWhenStockedFactor : 1.0;
+                double s = p.utility.wEat * (100.0 - a.satiety) * needFactor
+                        + p.utility.wFoodStock * Math.max(0.0, p.utility.targetFoodStock - hh.food)
+                        + bestShopScore;
+                Building sb = buildings.get(orgs.get(bestShop).buildingId);
+                c.offer(a.rng, noise, TaskType.BUY, bestShop, sb.centerX(), sb.centerY(), bestQty, bestPrice, 0, s);
+            }
+        }
+
+        // --- WORK at the current job
+        if (a.jobOrg >= 0) {
+            Org org = orgs.get(a.jobOrg);
+            int shStart, shEnd;
+            if (a.jobSlot >= 0 && a.jobSlot < org.slots.size()) {
+                Org.Slot sl = org.slots.get(a.jobSlot);
+                shStart = sl.shiftStartTick;
+                shEnd = sl.shiftEndTick;
+            } else {
+                shStart = org.openTick;
+                shEnd = org.closeTick;
+            }
+            if (tod >= shStart - lead && tod < shEnd && a.energy > p.utility.minWorkEnergy) {
+                double s = p.utility.wWork * needMoney + p.utility.workShiftBonus - sickPenalty;
+                if (hh.food < 1.0) s += p.utility.wWork * WORK_HUNGRY_BONUS;
+                Building wb = buildings.get(org.buildingId);
+                c.offer(a.rng, noise, TaskType.WORK, org.id, wb.centerX(), wb.centerY(), 0, 0, 0, s);
+            }
+            // a better-paid vacant slot elsewhere (even in another shift) may lure the worker away
+            if (workingAge && canTakeJob(a) && a.energy > p.utility.minWorkEnergy) {
+                double curWage = org.slots.get(a.jobSlot).wagePerHour;
+                int offerOrg = -1;
+                double offerWage = curWage + p.utility.jobSwitchWageMargin;
+                for (int oi = 0; oi < orgs.size(); oi++) {
+                    Org other = orgs.get(oi);
+                    if (other.id == org.id || other.vacantSlots <= 0) continue;
+                    double bestW = bestVacantWage(other, tod, lead);
+                    if (bestW < 0) continue;
+                    Building ob = buildings.get(other.buildingId);
+                    double dx = ob.centerX() - a.x, dy = ob.centerY() - a.y;
+                    double score = bestW - SWITCH_DISTANCE_WEIGHT * Math.sqrt(dx * dx + dy * dy);
+                    if (score > offerWage) { offerWage = score; offerOrg = other.id; }
+                }
+                if (offerOrg >= 0) {
+                    double diff = Math.max(0, offerWage - curWage);
+                    double s2 = p.utility.wWork * needMoney + p.utility.workShiftBonus + p.utility.jobSwitchBonus
+                            + diff * p.utility.jobSwitchWagePull - sickPenalty;
+                    Building ob = buildings.get(orgs.get(offerOrg).buildingId);
+                    c.offer(a.rng, noise, TaskType.FIND_JOB, offerOrg, ob.centerX(), ob.centerY(), 0, 0, 0, s2);
+                }
+            }
+        } else if (workingAge && canTakeJob(a) && a.energy > p.utility.minWorkEnergy) {
+            // --- FIND A JOB: pick the best vacant slot whose shift we could still join
+            int bestOrg = -1;
+            double bestUtility = -Double.MAX_VALUE;
+            for (int oi = 0; oi < orgs.size(); oi++) {
+                Org org = orgs.get(oi);
+                double bestSlotWage = bestVacantWage(org, tod, lead);
+                if (bestSlotWage < 0) continue;
+                Building wb = buildings.get(org.buildingId);
+                double dx = wb.centerX() - a.x, dy = wb.centerY() - a.y;
+                double utility = bestSlotWage - FIND_JOB_DISTANCE_WEIGHT * Math.sqrt(dx * dx + dy * dy);
+                if (utility > bestUtility) {
+                    bestUtility = utility;
+                    bestOrg = org.id;
+                }
+            }
+            if (bestOrg >= 0) {
+                // looking for a job is always somewhat attractive compared to idle; poverty makes it urgent
+                double s = p.utility.wWork * needMoney * FIND_JOB_NEED_FACTOR + p.utility.findJobBonus - sickPenalty;
+                if (needMoney > p.utility.findJobNeedThreshold) s += p.utility.findJobBonus;
+                if (s > 0) {
+                    Building wb = buildings.get(orgs.get(bestOrg).buildingId);
+                    c.offer(a.rng, noise, TaskType.FIND_JOB, bestOrg, wb.centerX(), wb.centerY(), 0, 0, 0, s);
+                }
+            }
+        }
+
+        // --- STROLL: in the daytime (not in one's personal night), with spare energy, people like to walk to a
+        //     pleasant spot — the square or a grown tree nearby. Sociable characters enjoy it more, and so do those
+        //     whose home is green and lit; greenery counts half as much as sociability.
+        if (!night && !a.sick && a.energy > p.utility.strollMinEnergy && a.satiety > p.utility.strollMinSatiety) {
+            double lush = homeAmenity(a);
+            double s = p.utility.strollDesire + p.utility.strollPull * ((a.sociability - 0.5) + 0.5 * (lush - 0.5));
+            if (a.age < p.population.adultAge) s *= p.utility.strollChildFactor;
+            if (s > 0) {
+                double[] spot = pickStrollSpot(a);
+                c.offer(a.rng, noise, TaskType.STROLL, -1, spot[0], spot[1], 0, 0, 0, s);
+            }
+        }
+
+        // --- IDLE at home (default fallback)
+        c.offer(a.rng, noise, TaskType.IDLE, -1, homeX, homeY, 0, 0, 0, p.utility.idleScore);
+
+        a.task.reset();
+        a.task.type = c.type;
+        a.task.orgId = c.orgId;
+        a.task.tx = c.tx;
+        a.task.ty = c.ty;
+        a.task.qty = c.qty;
+        a.task.price = c.price;
+        a.task.patience = c.patience;
+        if (c.type == TaskType.STROLL) strolls++;
+        a.task.phase = Task.MOVING;
+        a.placeId = -1;
+    }
+
+    private static final class Choice {
+        TaskType type = TaskType.NONE;
+        int orgId = -1;
+        double tx, ty;
+        int qty;
+        double price;
+        int patience;
+        double best = Double.NEGATIVE_INFINITY;
+
+        void reset() {
+            type = TaskType.NONE;
+            orgId = -1;
+            tx = 0;
+            ty = 0;
+            qty = 0;
+            price = 0;
+            patience = 0;
+            best = Double.NEGATIVE_INFINITY;
+        }
+
+        void offer(Rng rng, double noise, TaskType t, int orgId, double tx, double ty,
+                   int qty, double price, int patience, double score) {
+            double s = score + noise * rng.gumbel();
+            if (s > best) {
+                best = s;
+                type = t;
+                this.orgId = orgId;
+                this.tx = tx;
+                this.ty = ty;
+                this.qty = qty;
+                this.price = price;
+                this.patience = patience;
+            }
+        }
+    }
+
+    // =====================================================================
+    // Conversations and social contagion
+    // =====================================================================
+
+    private void conversations() {
+        int nb = buildings.size();
+        if (groupOffset.length < nb + 1) groupOffset = new int[nb + 1];
+        Arrays.fill(groupOffset, 0, nb, 0);
+
+        // count agents per place
+        for (int i = 0; i < agents.size(); i++) {
+            Agent a = agents.get(i);
+            if (!a.alive) continue;
+            if (a.placeId < 0) continue;
+            if (a.task.type == TaskType.SLEEP) continue;
+            groupOffset[a.placeId]++;
+        }
+        int total = 0;
+        for (int b = 0; b < nb; b++) {
+            int c = groupOffset[b];
+            groupOffset[b] = total;
+            total += c;
+        }
+        groupOffset[nb] = total;
+        if (groupFlat.length < total) groupFlat = new int[Math.max(total, 16)];
+        int[] fill = new int[nb];
+        for (int i = 0; i < agents.size(); i++) {
+            Agent a = agents.get(i);
+            if (!a.alive) continue;
+            if (a.placeId < 0) continue;
+            if (a.task.type == TaskType.SLEEP) continue;
+            int b = a.placeId;
+            groupFlat[groupOffset[b] + fill[b]++] = i;
+        }
+
+        for (int b = 0; b < nb; b++) {
+            int from = groupOffset[b];
+            int to = b + 1 <= nb ? groupOffset[b + 1] : total;
+            int n = to - from;
+            if (n < 2) continue;
+            for (int k = 0; k < n; k++) {
+                if (!rng.chance(p.social.talkChancePerAgent)) continue;
+                int j = rng.nextInt(n - 1);
+                if (j >= k) j++;
+                int ia = groupFlat[from + k];
+                int ib = groupFlat[from + j];
+                Agent a = agents.get(ia);
+                Agent bb = agents.get(ib);
+                if (a.alive && bb.alive) converse(a, bb);
+            }
+        }
+    }
+
+    private void converse(Agent a, Agent b) {
+        conversations++;
+        if (p.health.enabled && p.health.infectionPerTalk > 0) {
+            infect(a, b);
+            infect(b, a);
+        }
+        double sa = a.suggestibility;
+        double sb = b.suggestibility;
+        boolean parentChildTalk = (a.age < p.population.workAge) != (b.age < p.population.workAge);
+        double rate = p.social.talkAxisRate * (parentChildTalk ? p.population.parentInfluenceFactor : 1.0);
+        a.eqAxis = clampNeg1To1(a.eqAxis + rate * sa * (b.eqAxis - a.eqAxis));
+        a.orderAxis = clampNeg1To1(a.orderAxis + rate * sa * (b.orderAxis - a.orderAxis));
+        a.tradAxis = clampNeg1To1(a.tradAxis + rate * sa * (b.tradAxis - a.tradAxis));
+        b.eqAxis = clampNeg1To1(b.eqAxis + rate * sb * (a.eqAxis - b.eqAxis));
+        b.orderAxis = clampNeg1To1(b.orderAxis + rate * sb * (a.orderAxis - b.orderAxis));
+        b.tradAxis = clampNeg1To1(b.tradAxis + rate * sb * (a.tradAxis - b.tradAxis));
+
+        double dg = b.grievance - a.grievance;
+        if (dg > 0) addGrievance(a, dg * p.social.talkGrievanceRate * sa);
+        else if (dg < 0) addGrievance(b, -dg * p.social.talkGrievanceRate * sb);
+
+        // envy: a conversation with a much richer household does not go unnoticed
+        Household ha = households.get(a.householdId);
+        Household hb = households.get(b.householdId);
+        if (ha != null && hb != null && ha.id != hb.id) {
+            if (ha.money > hb.money * p.social.envyRatio) addGrievance(b, p.social.envyGrievance);
+            else if (hb.money > ha.money * p.social.envyRatio) addGrievance(a, p.social.envyGrievance);
+        }
+
+        double dt = b.trust - a.trust;
+        a.trust = clamp(a.trust + p.social.talkTrustRate * sa * dt, 0, 100);
+        b.trust = clamp(b.trust + p.social.talkTrustRate * sb * (a.trust - b.trust), 0, 100);
+
+        Float oa = a.opinions.get(b.id);
+        double prevA = oa == null ? 0 : oa;
+        double nextA = prevA + p.social.talkOpinionGain;
+        a.opinions.put(b.id, (float) nextA);
+        if (prevA < p.social.tieThreshold && nextA >= p.social.tieThreshold) ties++;
+
+        Float ob = b.opinions.get(a.id);
+        double prevB = ob == null ? 0 : ob;
+        double nextB = prevB + p.social.talkOpinionGain;
+        b.opinions.put(a.id, (float) nextB);
+        if (prevB < p.social.tieThreshold && nextB >= p.social.tieThreshold) ties++;
+    }
+
+    /** Contagious conversation: a sick speaker may pass the illness to a susceptible partner. */
+    private void infect(Agent source, Agent target) {
+        if (!source.sick || target.sick || tick < target.immuneUntilTick) return;
+        if (!target.rng.chance(p.health.infectionPerTalk)) return;
+        target.sick = true;
+        target.sickUntilTick = tick + Math.max(1L, (long) (p.health.sickDurationDays * ticksPerDay));
+        illnessCases++;
+    }
+
+    /** How many living residents are ill right now. */
+    public int sickCount() {
+        int n = 0;
+        for (int i = 0; i < agents.size(); i++) {
+            Agent a = agents.get(i);
+            if (a.alive && a.sick) n++;
+        }
+        return n;
+    }
+
+    // =====================================================================
+    // Blame, death, births
+    // =====================================================================
+
+    /**
+     * Daily attribution of blame: four channels compete, each starting from its base weight (in social.*) and
+     * shifted by the character traits and beliefs that naturally feed it — distrust and knowledge point at the
+     * government, an egalitarian streak at the rich, traditionalism at outsiders, suggestibility and trust at oneself.
+     */
+    private void updateBlame(Agent a) {
+        var s = p.social;
+        double wGov = s.blameGovBase
+                + (100.0 - a.trust) / 100.0 * BLAME_GOV_LOW_TRUST
+                + (a.knowledge / 100.0) * BLAME_GOV_KNOWLEDGE
+                + (1.0 - a.suggestibility) * BLAME_GOV_INDEPENDENCE;
+        double wRich = s.blameRichBase + Math.max(0.0, a.eqAxis) * BLAME_RICH_EQUALITY;
+        double wOutsiders = s.blameOutsidersBase + Math.max(0.0, a.tradAxis) * BLAME_OUTSIDERS_TRADITION;
+        double wSelf = s.blameSelfBase + a.suggestibility * BLAME_SELF_SUGGESTIBILITY
+                + (a.trust / 100.0) * BLAME_SELF_TRUST;
+
+        Blame best = Blame.GOVERNMENT;
+        double bestW = wGov;
+        if (wRich > bestW) { bestW = wRich; best = Blame.RICH; }
+        if (wOutsiders > bestW) { bestW = wOutsiders; best = Blame.OUTSIDERS; }
+        if (wSelf > bestW) { best = Blame.SELF; }
+        a.blame = best;
+    }
+
+    private void killAgent(Agent a, DeathCause cause) {
+        if (!a.alive) return;
+        a.alive = false;
+        deaths++;
+        if (cause == DeathCause.STARVATION) starvationDeaths++;
+
+        // --- if the deceased was a buyer
+        if (a.task.type == TaskType.BUY && a.task.orgId >= 0) {
+            Org shop = orgs.get(a.task.orgId);
+            if (a.inQueue) {
+                shop.queue.remove(a.id);
+                a.inQueue = false;
+            }
+            if (a.task.phase == Task.IN_SERVICE && a.task.cashierId >= 0) {
+                Agent cashier = agents.get(a.task.cashierId);
+                if (cashier.servingBuyerId == a.id) cashier.servingBuyerId = -1;
+            }
+        }
+
+        // --- if the deceased was a cashier serving someone: the customer goes back to the front of the queue
+        if (a.servingBuyerId >= 0) {
+            Agent buyer = agents.get(a.servingBuyerId);
+            if (buyer.alive && buyer.inQueue) {
+                buyer.task.phase = Task.WAITING;
+                buyer.task.cashierId = -1;
+                if (buyer.task.orgId >= 0) orgs.get(buyer.task.orgId).queue.addFirst(buyer.id);
+            }
+            a.servingBuyerId = -1;
+        }
+
+        // --- free the job slot
+        if (a.jobOrg >= 0) {
+            Org org = orgs.get(a.jobOrg);
+            if (a.jobSlot >= 0 && a.jobSlot < org.slots.size()) {
+                Org.Slot sl = org.slots.get(a.jobSlot);
+                if (sl.workerId == a.id) {
+                    sl.workerId = -1;
+                    org.vacantSlots++;
+                }
+            }
+            a.jobOrg = -1;
+            a.jobSlot = -1;
+        }
+
+        if (a.householdId >= 0) {
+            households.get(a.householdId).members.remove(Integer.valueOf(a.id));
+        }
+        a.task.reset();
+        a.placeId = -1;
+    }
+
+    private void mortalityStep() {
+        for (int i = 0; i < agents.size(); i++) {
+            Agent a = agents.get(i);
+            if (!a.alive) continue;
+            double annual = p.population.adultMortalityPerYear;
+            if (a.age > p.population.elderAge) {
+                annual += (a.age - p.population.elderAge) * p.population.oldAgeMortalityPerYear;
+            }
+            double pDay = -Math.expm1(-annual / p.sim.daysPerYear);
+            if (a.rng.chance(pDay)) killAgent(a, DeathCause.OTHER);
+        }
+    }
+
+    private void birthsStep() {
+        var pp = p.population;
+        int n = households.size();
+        for (int h = 0; h < n; h++) {
+            Household hh = households.get(h);
+            Agent mother = null, father = null;
+            int children = 0;
+            boolean anyAlive = false;
+            for (int k = 0; k < hh.members.size(); k++) {
+                Agent a = agents.get(hh.members.get(k));
+                if (!a.alive) continue;
+                anyAlive = true;
+                if (a.age < pp.adultAge) {
+                    children++;
+                    continue;
+                }
+                if (!a.male && a.age <= pp.fertileAgeMax) { // adults only: minors were counted as children above
+                    if (mother == null) mother = a;
+                } else if (a.male && a.age >= pp.adultAge && a.age <= pp.fertileAgeMax + 12) {
+                    if (father == null) father = a;
+                }
+            }
+            if (!anyAlive || hh.homeBuilding < 0 || mother == null || father == null) continue;
+            if (children >= pp.maxChildrenPerHousehold) continue;
+            if (hh.money < pp.birthMinMoney || hh.food < pp.birthMinFood) continue;
+            if (mother.mood() < pp.birthMinMood) continue;
+            if (rng.chance(pp.birthChancePerDay)) spawnNewborn(hh, mother, father);
+        }
+    }
+
+    private void spawnNewborn(Household hh, Agent mother, Agent father) {
+        Building home = buildings.get(hh.homeBuilding);
+        double hx = home.centerX(), hy = home.centerY();
+        boolean male = rng.chance(0.5);
+        Agent c = newAgent(male, 0.0);
+        c.householdId = hh.id;
+        c.parentId = mother.id;
+        c.x = hx;
+        c.y = hy;
+        c.prevX = hx;
+        c.prevY = hy;
+        double n = p.population.childTraitNoise;
+        c.intellect = clamp01(0.5 * (mother.intellect + father.intellect) + rng.gaussian(0, n));
+        c.will = clamp01(0.5 * (mother.will + father.will) + rng.gaussian(0, n));
+        c.sociability = clamp01(0.5 * (mother.sociability + father.sociability) + rng.gaussian(0, n));
+        c.anxiety = clamp01(0.5 * (mother.anxiety + father.anxiety) + rng.gaussian(0, n));
+        c.suggestibility = clamp01(0.5 * (mother.suggestibility + father.suggestibility) + rng.gaussian(0, n));
+        c.craft = rng.range(1, 5);
+        c.knowledge = rng.range(1, 5);
+        c.influence = rng.range(1, 5);
+        double an = p.population.childAxisNoise;
+        c.eqAxis = clampNeg1To1(0.5 * (mother.eqAxis + father.eqAxis) + rng.gaussian(0, an));
+        c.orderAxis = clampNeg1To1(0.5 * (mother.orderAxis + father.orderAxis) + rng.gaussian(0, an));
+        c.tradAxis = clampNeg1To1(0.5 * (mother.tradAxis + father.tradAxis) + rng.gaussian(0, an));
+        c.trust = clamp(0.5 * (mother.trust + father.trust) + rng.gaussian(0, 6), 1, 99);
+        c.satiety = 70;
+        c.energy = 80;
+        c.health = 100;
+        hh.members.add(c.id);
+        births++;
+    }
+
+    // =====================================================================
+    // Metrics, snapshots, invariants
+    // =====================================================================
+
+    private void accumulateTickMetrics() {
+        int qSum = 0;
+        double pSum = 0;
+        for (int si = 0; si < shopIds.length; si++) {
+            Org shop = orgs.get(shopIds[si]);
+            int q = shop.queue.size();
+            shop.queueAccum += q;
+            dayQueueSum += q;
+            dayQueueSamples++;
+            if (q > dayQueueMax) dayQueueMax = q;
+            if (q > 0 && !shop.cashierPresent) cashierAbsentTicks++;
+            pSum += shop.price;
+        }
+        if (shopIds.length > 0) {
+            double avg = pSum / shopIds.length;
+            priceAccum += avg;
+            priceSamples++;
+            if (avg < priceMin) priceMin = avg;
+            if (avg > priceMax) priceMax = avg;
+        }
+    }
+
+    /** State family policy: daily allowance per child, financed by the municipal sector. */
+    private void payChildAllowance() {
+        double perChild = p.fiscal.childAllowancePerDay;
+        if (perChild <= 0 || orgs.isEmpty()) return;
+        double total = 0;
+        for (Household hh : households) {
+            int kids = 0;
+            for (int k = 0; k < hh.members.size(); k++) {
+                Agent a = agents.get(hh.members.get(k));
+                if (a.alive && a.age < p.population.workAge) kids++;
+            }
+            if (kids > 0) {
+                double amount = kids * perChild;
+                hh.money += amount;
+                total += amount;
+            }
+        }
+        if (total > 0) {
+            treasury -= total;
+            allowancePaid += total;
+        }
+    }
+
+    /** A shop left without a cashier raises the offered wage every day until someone takes the seat. */
+    private void raiseWagesForVacancies() {
+        double growth = p.market.vacancyWageGrowth;
+        if (growth <= 0) return;
+        for (int si = 0; si < shopIds.length; si++) {
+            Org shop = orgs.get(shopIds[si]);
+            for (Org.Slot sl : shop.slots) {
+                if (sl.workerId >= 0) continue;
+                double cap = sl.baseWagePerHour * p.market.vacancyWageCapMultiplier;
+                double wage = Math.min(cap, sl.wagePerHour * (1.0 + growth));
+                sl.wagePerHour = Math.round(wage * 100.0) / 100.0;
+            }
+        }
+    }
+
+    /** All municipal revenue and spending of the day is settled into one town treasury. */
+    private void settleOrgs() {
+        for (Org org : orgs) {
+            treasury += org.cash;
+            org.cash = 0;
+        }
+    }
+
+    /** Farm output is not stored forever: a small share spoils every day. */
+    private void spoilFarmStock() {
+        int wi = weather.ordinal();
+        double weatherFactor = wi < p.nature.spoilageFactor.length ? p.nature.spoilageFactor[wi] : 1.0;
+        double rate = p.kinds.farm.spoilagePerDay * weatherFactor;
+        if (rate <= 0) return;
+        for (int fi = 0; fi < farmIds.length; fi++) {
+            Org farm = orgs.get(farmIds[fi]);
+            if (farm.stock > 0) {
+                double lost = farm.stock * rate;
+                farm.stock -= lost;
+                spoiledFood += lost;
+            }
+        }
+    }
+
+    /** Unused trails are slowly reclaimed by grass; busy routes stay worn. */
+    private void decayWear() {
+        double k = 1.0 - p.sim.pathWearDecayPerDay;
+        if (k >= 1.0) return;
+        float kf = (float) Math.max(0.0, k);
+        for (int i = 0; i < wear.length; i++) wear[i] *= kf;
+    }
+
+    /** Daily housing step: property tax, arrears, eviction, and moving back into vacant municipal houses. */
+    private void housingStep() {
+        double tax = p.fiscal.housingTaxPerDay;
+        double evictionLimit = p.fiscal.evictionArrears;
+        for (int h = 0; h < households.size(); h++) {
+            Household hh = households.get(h);
+            if (hh.homeBuilding < 0) continue;
+            boolean anyAlive = false;
+            for (int k = 0; k < hh.members.size(); k++) {
+                if (agents.get(hh.members.get(k)).alive) { anyAlive = true; break; }
+            }
+            if (!anyAlive) {
+                Building b = buildings.get(hh.homeBuilding);
+                if (b.householdId == hh.id) b.householdId = -1;
+                hh.homeBuilding = -1;
+                hh.taxArrears = 0;
+                continue;
+            }
+            if (tax > 0) {
+                double paid = Math.min(tax, hh.money);
+                hh.money -= paid;
+                treasury += paid;
+                housingTaxCollected += paid;
+                double unpaid = tax - paid;
+                if (unpaid > 1e-9) hh.taxArrears += unpaid;
+                else hh.taxArrears = Math.max(0, hh.taxArrears - tax * 0.5);
+            }
+            if (hh.taxArrears >= evictionLimit) evict(hh);
+        }
+        // homeless families that have saved enough rent a vacant municipal house
+        double deposit = p.fiscal.homelessDeposit;
+        for (int h = 0; h < households.size(); h++) {
+            Household hh = households.get(h);
+            if (hh.homeBuilding >= 0 || hh.money < deposit) continue;
+            int houseIdx = findVacantHouse();
+            if (houseIdx < 0) break;
+            hh.money -= deposit;
+            treasury += deposit;
+            Building b = buildings.get(houseIdx);
+            b.householdId = hh.id;
+            hh.homeBuilding = houseIdx;
+            hh.taxArrears = 0;
+        }
+    }
+
+    private int findVacantHouse() {
+        for (int i = 0; i < buildings.size(); i++) {
+            Building b = buildings.get(i);
+            if (b.type == Building.Type.HOUSE && b.householdId < 0) return i;
+        }
+        return -1;
+    }
+
+    // =====================================================================
+    // Construction: founders' sites and grown-up children building their own house
+    // =====================================================================
+
+    /**
+     * Starts a construction project on the next free lot along the streets and opens a builders' brigade for it.
+     * plannedAgent >= 0: a grown-up child whose family commissioned a house; -1: municipal project.
+     */
+    private boolean startConstruction(int plannedAgent, Building.Type kind) {
+        int[] lot = nextLot();
+        if (lot == null) return false;
+        return startConstructionAt(lot[0], lot[1], kind, plannedAgent);
+    }
+
+    /** Starts a construction site of the given kind on a chosen free cell; small amenity works get a one-man brigade. */
+    private boolean startConstructionAt(int x, int y, Building.Type kind, int plannedAgent) {
+        if (!isFree(x, y)) return false;
+        occupied[x][y] = true;
+        Building b = new Building(buildings.size(), Building.Type.CONSTRUCTION, x, y);
+        b.plannedType = kind;
+        b.plannedAgent = plannedAgent;
+        buildings.add(b);
+        Org org = new Org(orgs.size(), Org.Type.BUILDER, b.id);
+        org.openTick = hourToTick(p.kinds.builders.openHour);
+        org.closeTick = hourToTick(p.kinds.builders.closeHour);
+        int seats = (kind == Building.Type.LAMP || kind == Building.Type.TREE) ? 1 : p.kinds.builders.slots;
+        for (int s = 0; s < seats; s++) {
+            org.slots.add(new Org.Slot(org.id, "строитель", p.kinds.builders.wagePerHour, org.openTick, org.closeTick));
+        }
+        org.vacantSlots = org.slots.size();
+        b.orgId = org.id;
+        orgs.add(org);
+        constructionStarted++;
+        return true;
+    }
+
+    /** Frees the builders of a finished site: the brigade is disbanded and its workers go looking for a new job. */
+    private void disbandBrigade(Building b) {
+        if (b.orgId < 0 || b.orgId >= orgs.size()) return;
+        Org org = orgs.get(b.orgId);
+        for (int k = 0; k < org.slots.size(); k++) {
+            Org.Slot sl = org.slots.get(k);
+            int wid = sl.workerId;
+            sl.workerId = -1;
+            if (wid < 0) continue;
+            Agent w = agents.get(wid);
+            if (w.jobOrg == org.id) { w.jobOrg = -1; w.jobSlot = -1; }
+            if (w.alive && w.task.type == TaskType.WORK && w.task.orgId == org.id) finishTask(w);
+        }
+        org.vacantSlots = 0;
+    }
+
+    /** The site is finished: it becomes what was planned (house, shop, school, hospital, lamp, tree). */
+    private void completeSite(Building b) {
+        if (b.type != Building.Type.CONSTRUCTION) return;
+        Building.Type kind = b.plannedType;
+        b.type = kind;
+        b.progress = 1.0;
+        b.builtTick = tick;
+        disbandBrigade(b);
+        switch (kind) {
+            case HOUSE -> {
+                housesBuilt++;
+                int moverId = b.plannedAgent;
+                if (moverId >= 0 && moverId < agents.size()) {
+                    Agent mover = agents.get(moverId);
+                    if (mover.alive && mover.householdId >= 0 && mover.householdId < households.size()) {
+                        Household old = households.get(mover.householdId);
+                        if (old.members.size() > 1 && old.members.remove(Integer.valueOf(moverId))) {
+                            var cp = p.construction;
+                            Household fresh = new Household(households.size());
+                            fresh.homeBuilding = b.id;
+                            fresh.money = old.money * cp.leaveShare;
+                            old.money -= fresh.money;
+                            fresh.food = old.food * cp.leaveShare;
+                            old.food -= fresh.food;
+                            fresh.members.add(moverId);
+                            households.add(fresh);
+                            mover.householdId = fresh.id;
+                            b.householdId = fresh.id;
+                            if (mover.task.type == TaskType.SLEEP || mover.task.type == TaskType.EAT
+                                    || mover.task.type == TaskType.IDLE) {
+                                finishTask(mover); // the next decision will use his own new home
+                            }
+                        }
+                    }
+                }
+            }
+            case SHOP -> {
+                // a new municipal shop opens with empty shelves (the farms restock it) at the common market price
+                openShop(b, 0.0, 0.0, averageShopPrice());
+                civicBuilt++;
+            }
+            case SCHOOL -> {
+                openSchool(b);
+                civicBuilt++;
+            }
+            case HOSPITAL -> {
+                openHospital(b);
+                civicBuilt++;
+            }
+            case LAMP -> lampsBuilt++;
+            case TREE -> {
+                b.growth = 0.0; // fresh sapling, grows in applyTreeGrowth()
+                treesPlanted++;
+            }
+            default -> { }
+        }
+    }
+
+    private boolean householdHasPendingSite(int householdId) {
+        for (int i = 0; i < buildings.size(); i++) {
+            Building b = buildings.get(i);
+            if (b.type != Building.Type.CONSTRUCTION || b.plannedType != Building.Type.HOUSE || b.plannedAgent < 0) continue;
+            if (agents.get(b.plannedAgent).householdId == householdId) return true;
+        }
+        return false;
+    }
+
+    /**
+     * Daily family construction rule: a family that has a grown-up child and enough savings builds a new log house
+     * for a separate household; the child moves in when the builders finish.
+     */
+    private void constructionStep() {
+        var cp = p.construction;
+        var house = p.kinds.house;
+        if (!cp.enabled) return;
+        int active = 0;
+        for (int i = 0; i < buildings.size(); i++) {
+            Building b = buildings.get(i);
+            if (b.type == Building.Type.CONSTRUCTION && b.plannedType == Building.Type.HOUSE) active++;
+        }
+        for (int h = 0; h < households.size() && active < house.maxSites; h++) {
+            Household hh = households.get(h);
+            if (hh.homeBuilding < 0 || hh.members.size() < 2) continue;
+            if (hh.money < house.cost + cp.leaveReserve) continue;
+            if (householdHasPendingSite(hh.id)) continue;
+            // a grown-up child whose parent still lives in the same household is ready to set up his own home
+            Agent mover = null;
+            for (int k = 0; k < hh.members.size(); k++) {
+                Agent a = agents.get(hh.members.get(k));
+                if (!a.alive || a.age < cp.leaveAge || a.parentId < 0 || a.parentId >= agents.size()) continue;
+                Agent parent = agents.get(a.parentId);
+                if (!parent.alive || parent.householdId != hh.id) continue;
+                if (mover == null || a.age > mover.age) mover = a;
+            }
+            if (mover == null) continue;
+            hh.money -= house.cost;
+            treasury += house.cost;
+            if (startConstruction(mover.id, Building.Type.HOUSE)) {
+                active++;
+            } else {
+                hh.money += house.cost; // no free lot: refund
+                treasury -= house.cost;
+                break;
+            }
+        }
+    }
+
+    // =====================================================================
+    // Public works and town comfort: five services (shop, school, hospital, lamp, tree)
+    // =====================================================================
+
+    /** The municipal services the town looks after; the order breaks ties between equally loaded services. */
+    private static final Building.Type[] TOWN_SERVICES = {
+            Building.Type.SHOP, Building.Type.SCHOOL, Building.Type.HOSPITAL, Building.Type.LAMP, Building.Type.TREE
+    };
+
+    /** Parameters of an object that can stand in the town (one row of Params.kinds). */
+    private Params.KindParams kindParams(Building.Type kind) {
+        var k = p.kinds;
+        return switch (kind) {
+            case HOUSE, CONSTRUCTION -> k.house;
+            case FARM -> k.farm;
+            case SHOP -> k.shop;
+            case SCHOOL -> k.school;
+            case TOWN_HALL -> k.hall;
+            case HOSPITAL -> k.hospital;
+            case LAMP -> k.lamp;
+            case TREE -> k.tree;
+        };
+    }
+
+    private static int serviceIndex(Building.Type kind) {
+        for (int i = 0; i < TOWN_SERVICES.length; i++) {
+            if (TOWN_SERVICES[i] == kind) return i;
+        }
+        return -1;
+    }
+
+    /** How many residents, pupils or houses one object of this kind is expected to serve. */
+    private double serviceNorm(Building.Type kind) {
+        var tp = p.town;
+        return switch (kind) {
+            case SHOP -> tp.residentsPerShop;
+            case SCHOOL -> tp.pupilsPerSchool;
+            case HOSPITAL -> tp.residentsPerHospital;
+            case LAMP -> tp.housesPerLamp;
+            default -> tp.housesPerTree;
+        };
+    }
+
+    /** The demand side of a service norm: residents, school-age pupils or houses. */
+    private static double serviceDemand(Building.Type kind, int residents, int pupils, int houses) {
+        return switch (kind) {
+            case SCHOOL -> pupils;
+            case LAMP, TREE -> houses;
+            default -> residents; // SHOP, HOSPITAL
+        };
+    }
+
+    private boolean serviceEnabled(Building.Type kind) {
+        return (kind == Building.Type.LAMP || kind == Building.Type.TREE) ? p.town.improvementEnabled : p.town.civicEnabled;
+    }
+
+    /** The public objects the council can order: everything the municipal services are made of. */
+    public static boolean isPublicWork(Building.Type kind) {
+        return kind == Building.Type.SHOP || kind == Building.Type.SCHOOL || kind == Building.Type.HOSPITAL
+                || kind == Building.Type.LAMP || kind == Building.Type.TREE;
+    }
+
+    /** Price of a public object: what the treasury pays for it when the works are ordered (0 for non-public kinds). */
+    public double publicWorkCost(Building.Type kind) {
+        return isPublicWork(kind) ? kindParams(kind).cost : 0.0;
+    }
+
+    /** Council order (the player's decision): queue a public object; it starts when the treasury and the brigade allow. */
+    public boolean orderBuild(Building.Type kind) {
+        if (!isPublicWork(kind) || orders.size() >= 12) return false;
+        orders.addLast(kind);
+        return true;
+    }
+
+    /** Cancels the most recent queued order of this kind, if any. */
+    public boolean cancelOrder(Building.Type kind) {
+        var it = orders.descendingIterator();
+        while (it.hasNext()) {
+            if (it.next() == kind) {
+                it.remove();
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Public works of the town. Every service has a norm — how many residents, pupils or houses one object serves;
+     * its load is demand divided by what the existing and pending objects can serve. Council orders (the player's)
+     * are carried out first, in the order they were placed. Then, if the town builds by itself (town.autoBuild),
+     * it orders works for the most over-loaded service (load above 1). A work starts only while fewer than
+     * town.maxSites public works are under construction and the treasury can pay its price (kinds.<kind>.cost) and
+     * still keep its reserve (fiscal.treasuryReserve).
+     */
+    private void publicWorksStep() {
+        var tp = p.town;
+        if (orders.isEmpty() && (!tp.autoBuild || (!tp.civicEnabled && !tp.improvementEnabled))) return;
+        int residents = 0, pupils = 0, houses = 0;
+        for (int i = 0; i < agents.size(); i++) {
+            Agent a = agents.get(i);
+            if (!a.alive) continue;
+            residents++;
+            if (a.age >= p.population.schoolAgeMin && a.age < p.population.workAge) pupils++;
+        }
+        int[] have = new int[TOWN_SERVICES.length];
+        int pending = 0;
+        for (int i = 0; i < buildings.size(); i++) {
+            Building b = buildings.get(i);
+            if (b.type == Building.Type.HOUSE) houses++;
+            Building.Type kind = b.type == Building.Type.CONSTRUCTION ? b.plannedType : b.type;
+            int idx = serviceIndex(kind);
+            if (idx < 0) continue;
+            have[idx]++;
+            if (b.type == Building.Type.CONSTRUCTION) pending++;
+        }
+        // 1) council orders come first, in the order they were placed
+        while (!orders.isEmpty() && pending < tp.maxSites) {
+            Building.Type kind = orders.peekFirst();
+            double cost = kindParams(kind).cost;
+            if (treasury - cost < p.fiscal.treasuryReserve) break; // wait for money
+            if (!startPublicWorks(kind)) { orders.pollFirst(); continue; } // nowhere to build: drop the order
+            treasury -= cost;
+            worksSpent += cost;
+            orders.pollFirst();
+            have[serviceIndex(kind)]++;
+            pending++;
+        }
+        if (!tp.autoBuild) return;
+        // 2) automatic care: the most over-loaded enabled service gets a new object
+        for (int free = tp.maxSites - pending; free > 0; free--) {
+            Building.Type want = null;
+            double worstLoad = 1.0;
+            for (int si = 0; si < TOWN_SERVICES.length; si++) {
+                Building.Type kind = TOWN_SERVICES[si];
+                if (!serviceEnabled(kind)) continue;
+                double load = serviceDemand(kind, residents, pupils, houses) / Math.max(1e-9, serviceNorm(kind) * have[si]);
+                if (load > worstLoad) { worstLoad = load; want = kind; }
+            }
+            if (want == null) break;
+            double cost = kindParams(want).cost;
+            if (treasury - cost < p.fiscal.treasuryReserve) break;
+            if (!startPublicWorks(want)) break;
+            treasury -= cost;
+            worksSpent += cost;
+            have[serviceIndex(want)]++;
+        }
+    }
+
+    /** Starts a municipal object: civic buildings take the next free lot, lamps and trees the best free spot by a street. */
+    private boolean startPublicWorks(Building.Type kind) {
+        if (kind != Building.Type.LAMP && kind != Building.Type.TREE) return startConstruction(-1, kind);
+        int[] spot = findImproveSpot(kind);
+        return spot != null && startConstructionAt(spot[0], spot[1], kind, -1);
+    }
+
+    private static double hash01(int x, int y) {
+        int h = x * 374761393 + y * 668265263;
+        h = (h ^ (h >>> 13)) * 1274126177;
+        h ^= h >>> 16;
+        return (h & 0xFFFF) / 65535.0;
+    }
+
+    /** True when a street or the paved square is in one of the four cells next to (x, y). */
+    private boolean touchesPaved(int x, int y) {
+        int idx = y * mapSize + x;
+        return street[(y + 1) * mapSize + x] || street[(y - 1) * mapSize + x]
+                || street[y * mapSize + x + 1] || street[y * mapSize + x - 1]
+                || plaza[(y + 1) * mapSize + x] || plaza[(y - 1) * mapSize + x]
+                || plaza[y * mapSize + x + 1] || plaza[y * mapSize + x - 1];
+    }
+
+    /**
+     * Best free spot for a street lamp or a tree: a freed lot next to a street or the square inside the town.
+     * Lamps try to spread evenly (maximising the distance to the nearest existing lamp); trees scatter with a pull
+     * to the square and the busy centre.
+     */
+    private int[] findImproveSpot(Building.Type kind) {
+        var tp = p.town;
+        int cx = mapSize / 2, cy = mapSize / 2;
+        double townR = mapSize * p.world.townRadius;
+        boolean lamp = kind == Building.Type.LAMP;
+        double minSpacing = lamp ? tp.lampSpacing : tp.treeSpacing;
+        int n = buildings.size();
+        double[] ox = new double[n + 2], oy = new double[n + 2];
+        int cnt = 0;
+        for (int i = 0; i < buildings.size(); i++) {
+            Building b = buildings.get(i);
+            boolean same = b.type == kind || (b.type == Building.Type.CONSTRUCTION && b.plannedType == kind);
+            if (!same) continue;
+            ox[cnt] = b.centerX(); oy[cnt] = b.centerY(); cnt++;
+        }
+        int[] best = null;
+        double bestScore = -Double.MAX_VALUE;
+        for (int y = 1; y < mapSize - 1; y++) {
+            for (int x = 1; x < mapSize - 1; x++) {
+                if (x <= riverRight[y]) continue; // keep the western meadow open
+                if (!isFree(x, y)) continue;
+                if (!touchesPaved(x, y)) continue;
+                double dx = x + 0.5 - cx, dy = y + 0.5 - cy;
+                double dc = Math.sqrt(dx * dx + dy * dy);
+                if (dc > townR) continue;
+                double dmin = 1e9;
+                for (int k = 0; k < cnt; k++) {
+                    double ddx = x + 0.5 - ox[k], ddy = y + 0.5 - oy[k];
+                    double d = Math.sqrt(ddx * ddx + ddy * ddy);
+                    if (d < dmin) dmin = d;
+                }
+                if (cnt > 0 && dmin < minSpacing * 0.5) continue;
+                double spacing = Math.min(dmin, minSpacing * 1.7);
+                double score = lamp
+                        ? spacing * 2.0 - dc * 0.08 + 0.15 * hash01(x, y)
+                        : spacing * 1.5 - dc * 0.22 + 0.35 * hash01(x, y);
+                if (score > bestScore) { bestScore = score; best = new int[]{x, y}; }
+            }
+        }
+        return best;
+    }
+
+    /** Trees grow from saplings to mature trees; comfort and the picture depend on growth (see town.treeMatureGrowth). */
+    private void applyTreeGrowth() {
+        double days = Math.max(1.0, p.town.treeMatureDays);
+        double step = 1.0 / days;
+        for (int i = 0; i < buildings.size(); i++) {
+            Building b = buildings.get(i);
+            if (b.type == Building.Type.TREE && b.growth < 1.0) b.growth = Math.min(1.0, b.growth + step);
+        }
+    }
+
+    /** True when a building of the given type stands within the radius of the home (for trees: grown enough). */
+    private boolean hasNearby(Building home, Building.Type kind, double radius, boolean matureOnly) {
+        if (radius <= 0) return false;
+        double r2 = radius * radius;
+        double hx = home.centerX(), hy = home.centerY();
+        double mature = p.town.treeMatureGrowth;
+        for (int i = 0; i < buildings.size(); i++) {
+            Building b = buildings.get(i);
+            if (b.type != kind) continue;
+            if (matureOnly && b.growth < mature) continue;
+            double dx = b.centerX() - hx, dy = b.centerY() - hy;
+            if (dx * dx + dy * dy <= r2) return true;
+        }
+        return false;
+    }
+
+    private boolean homeLit(Building home) {
+        return hasNearby(home, Building.Type.LAMP, p.town.lampRadius, false);
+    }
+
+    private boolean homeGreen(Building home) {
+        return hasNearby(home, Building.Type.TREE, p.town.treeRadius, true);
+    }
+
+    /** Comfort of a home, 0..1: a lamp within reach gives its share, a grown tree gives the rest. */
+    private double comfortOf(Building home) {
+        var tp = p.town;
+        double c = 0;
+        if (homeLit(home)) c += tp.lampShareOfComfort;
+        if (homeGreen(home)) c += 1.0 - tp.lampShareOfComfort;
+        return c;
+    }
+
+    /** Share of homed families whose house is within a lamp radius (lit == true) or a tree radius. */
+    public double homeShare(boolean lit) {
+        int total = 0, covered = 0;
+        for (int i = 0; i < households.size(); i++) {
+            Household hh = households.get(i);
+            if (hh.homeBuilding < 0) continue;
+            total++;
+            Building home = buildings.get(hh.homeBuilding);
+            if (lit ? homeLit(home) : homeGreen(home)) covered++;
+        }
+        return total > 0 ? covered / (double) total : 0.0;
+    }
+
+    /** How many families live in houses within the given radius (in cells) of a point — for an amenity's card. */
+    public int homesNear(double x, double y, double radius) {
+        double r2 = radius * radius;
+        int n = 0;
+        for (int i = 0; i < households.size(); i++) {
+            Household hh = households.get(i);
+            if (hh.homeBuilding < 0) continue;
+            Building home = buildings.get(hh.homeBuilding);
+            double dx = home.centerX() - x, dy = home.centerY() - y;
+            if (dx * dx + dy * dy <= r2) n++;
+        }
+        return n;
+    }
+
+    /**
+     * Daily comfort of the town: every family's home has a comfort from 0 to 1 (a lamp brings light, a grown tree
+     * brings greenery); comfort eases nightly grievance and nudges trust up. Improvements thus spread through the
+     * town as lamps and trees appear.
+     */
+    void applyTownComfort() {
+        var tp = p.town;
+        for (int i = 0; i < households.size(); i++) {
+            Household hh = households.get(i);
+            if (hh.homeBuilding < 0) continue;
+            double c = comfortOf(buildings.get(hh.homeBuilding));
+            if (c <= 0) continue;
+            double relief = tp.comfortGrievanceReliefPerDay * c;
+            double trust = tp.comfortTrustPerDay * c;
+            for (int k = 0; k < hh.members.size(); k++) {
+                Agent a = agents.get(hh.members.get(k));
+                if (!a.alive) continue;
+                a.grievance = Math.max(0, a.grievance - relief);
+                a.trust = Math.min(100, a.trust + trust);
+            }
+        }
+    }
+
+    private void evict(Household hh) {
+        Building b = buildings.get(hh.homeBuilding);
+        if (b.householdId == hh.id) b.householdId = -1;
+        hh.homeBuilding = -1;
+        hh.taxArrears = 0;
+        evictions++;
+        for (int k = 0; k < hh.members.size(); k++) {
+            Agent a = agents.get(hh.members.get(k));
+            if (!a.alive) continue;
+            addGrievance(a, p.social.evictionGrievance);
+            a.remember(Mem.EVICTED, 0, tick);
+            if (a.task.type == TaskType.SLEEP || a.task.type == TaskType.EAT || a.task.type == TaskType.IDLE) {
+                finishTask(a);
+            }
+        }
+    }
+
+    private void endOfDay() {
+        spoilFarmStock();
+        decayWear();
+        settleOrgs();
+        raiseWagesForVacancies();
+        payChildAllowance();
+        housingStep();
+        constructionStep();
+        publicWorksStep();
+        applyTreeGrowth();
+        applyTownComfort();
+        applyWeatherGrievance();
+        double ageStep = 1.0 / p.sim.daysPerYear;
+        for (int i = 0; i < agents.size(); i++) {
+            Agent ag = agents.get(i);
+            if (ag.alive) ag.age += ageStep;
+        }
+        if (currentDay() % p.sim.daysPerYear == 0) harvestShock = drawHarvestShock();
+        healthStep();
+        if (p.population.birthsEnabled) birthsStep();
+        mortalityStep();
+        for (int i = 0; i < agents.size(); i++) {
+            Agent a = agents.get(i);
+            if (a.alive) updateBlame(a);
+        }
+        recordObjectHistory();
+        daily.add(snapshot());
+        checkInvariants();
+        weather = drawWeather(weather);
+
+        dayQueueSum = 0;
+        dayQueueSamples = 0;
+        dayQueueMax = 0;
+    }
+
+    /** Bad weather adds to the general mood of the town; a clear day eases it a little. */
+    private void applyWeatherGrievance() {
+        if (!p.nature.enabled) return;
+        int wi = weather.ordinal();
+        if (wi >= p.nature.grievancePerDay.length) return;
+        double delta = p.nature.grievancePerDay[wi];
+        if (delta == 0) return;
+        for (int i = 0; i < agents.size(); i++) {
+            Agent a = agents.get(i);
+            if (!a.alive) continue;
+            if (delta > 0) addGrievance(a, delta);
+            else a.grievance = Math.max(0, a.grievance + delta);
+        }
+    }
+
+    /** One point per day for every resident, family and organisation — the data behind the cards' history charts. */
+    private void recordObjectHistory() {
+        for (int i = 0; i < agents.size(); i++) {
+            Agent a = agents.get(i);
+            if (!a.alive) continue;
+            a.histSatiety.add(a.satiety);
+            a.histHealth.add(a.health);
+            a.histMood.add(a.mood());
+            a.histTrust.add(a.trust);
+            a.histGrievance.add(a.grievance);
+        }
+        for (int i = 0; i < households.size(); i++) {
+            Household hh = households.get(i);
+            int alive = 0;
+            for (int k = 0; k < hh.members.size(); k++) if (agents.get(hh.members.get(k)).alive) alive++;
+            hh.histMembers.add(alive);
+            hh.histMoney.add(hh.money);
+            hh.histFood.add(hh.food);
+            hh.histArrears.add(hh.taxArrears);
+        }
+        for (int i = 0; i < orgs.size(); i++) {
+            Org o = orgs.get(i);
+            o.histStock.add(o.stock);
+            o.histFilled.add(o.filledSlots());
+            if (o.type == Org.Type.SHOP) {
+                o.histQueue.add(o.queueAccum / ticksPerDay);
+                o.queueAccum = 0;
+            }
+        }
+    }
+
+    private DailySnapshot snapshot() {
+        DailySnapshot s = new DailySnapshot();
+        s.day = currentDay();
+        s.weather = weather;
+        s.season = seasonIndex();
+
+        int population = 0, adults = 0, employed = 0;
+        double sumSat = 0, sumEn = 0, sumHealth = 0, sumMood = 0, sumTrust = 0, sumGriev = 0;
+        double aggrieved = 0, blameGov = 0, sumCraft = 0, sumKnow = 0, sumAge = 0, sumFriends = 0;
+        double threshold = p.social.tieThreshold;
+        int homelessCount = 0, sickCount = 0;
+        int citizensCount = 0, schoolKidsCount = 0;
+        for (int i = 0; i < agents.size(); i++) {
+            Agent a = agents.get(i);
+            if (!a.alive) continue;
+            population++;
+            if (households.get(a.householdId).homeBuilding < 0) homelessCount++;
+            if (a.sick) sickCount++;
+            if (a.citizen) citizensCount++;
+            if (a.age >= p.population.schoolAgeMin && a.age < p.population.workAge) schoolKidsCount++;
+            if (a.age >= p.population.workAge) adults++;
+            if (a.jobOrg >= 0) employed++;
+            sumSat += a.satiety;
+            sumEn += a.energy;
+            sumHealth += a.health;
+            sumMood += a.mood();
+            sumTrust += a.trust;
+            sumGriev += a.grievance;
+            if (a.grievance >= 50) aggrieved++;
+            if (a.blame == Blame.GOVERNMENT) blameGov++;
+            sumCraft += a.craft;
+            sumKnow += a.knowledge;
+            sumAge += a.age;
+            for (Float op : a.opinions.values()) if (op >= threshold) sumFriends++;
+
+        }
+        s.population = population;
+        s.adults = adults;
+        s.children = population - adults;
+        s.employed = employed;
+        s.unemployedAdults = Math.max(0, adults - employed);
+        s.starving = 0;
+        for (Agent a : agents) if (a.alive && a.satiety < 10) s.starving++;
+
+        int vacant = 0;
+        for (Org org : orgs) for (Org.Slot sl : org.slots) if (sl.workerId < 0) vacant++;
+        s.vacancies = vacant;
+        s.vacantSlots = vacant;
+
+        double inv = population > 0 ? 1.0 / population : 0;
+        s.meanSatiety = sumSat * inv;
+        s.meanEnergy = sumEn * inv;
+        s.meanHealth = sumHealth * inv;
+        s.meanMood = sumMood * inv;
+        s.meanTrust = sumTrust * inv;
+        s.meanGrievance = sumGriev * inv;
+        s.aggrievedShare = aggrieved * inv;
+        s.blameGovShare = blameGov * inv;
+        s.meanCraft = sumCraft * inv;
+        s.meanKnowledge = sumKnow * inv;
+        s.meanAge = sumAge * inv;
+        s.meanFriends = sumFriends * inv;
+
+        // households
+        int hhCount = 0;
+        double moneySum = 0, hhFoodSum = 0, hhArrearsSum = 0;
+        double[] monies = new double[households.size()];
+        for (Household hh : households) {
+            hhFoodSum += hh.food;
+            hhArrearsSum += hh.taxArrears;
+            if (hh.members.isEmpty()) continue;
+            hhCount++;
+            moneySum += hh.money;
+            monies[hhCount - 1] = hh.money;
+        }
+        s.households = hhCount;
+        s.meanHhMoney = hhCount > 0 ? moneySum / hhCount : 0;
+        s.hhMoney = moneySum;
+        s.hhFood = hhFoodSum;
+        s.hhArrears = hhArrearsSum;
+        s.giniMoney = gini(monies, hhCount);
+        s.spoiledFood = spoiledFood;
+
+        // economy
+        double pSum = 0, stockSum = 0;
+        for (int si = 0; si < shopIds.length; si++) {
+            Org shop = orgs.get(shopIds[si]);
+            pSum += shop.price;
+            stockSum += shop.stock;
+        }
+        s.priceAvg = shopIds.length > 0 ? pSum / shopIds.length : 0;
+        s.shopStock = stockSum;
+
+        double food = 0;
+        for (Household hh : households) food += hh.food;
+        for (Org org : orgs) food += org.stock;
+        s.foodTotal = food;
+
+        double money = 0;
+        for (Household hh : households) money += hh.money;
+        for (Org org : orgs) money += org.cash;
+        money += treasury;
+        s.moneyTotal = money;
+        s.treasury = treasury;
+        s.taxes = taxesCollected;
+        s.allowance = allowancePaid;
+        s.housingTax = housingTaxCollected;
+        s.homeless = homelessCount;
+        s.evictions = evictions;
+        s.citizens = citizensCount;
+        s.schoolKids = schoolKidsCount;
+        s.registrations = registrations;
+        s.sick = sickCount;
+        s.illnessCases = illnessCases;
+        s.illnessDeaths = illnessDeaths;
+        s.healedCases = healedCases;
+        s.treatmentFees = treatmentFees;
+        s.harvestShock = harvestShock;
+        int vacantHomes = 0, houses = 0, sites = 0, civicSites = 0, shops = 0, schools = 0, hospitals = 0, lamps = 0, trees = 0;
+        for (int i = 0; i < buildings.size(); i++) {
+            Building b = buildings.get(i);
+            switch (b.type) {
+                case HOUSE -> {
+                    houses++;
+                    if (b.householdId < 0) vacantHomes++;
+                }
+                case CONSTRUCTION -> {
+                    if (b.plannedType == Building.Type.HOUSE) sites++;
+                    else civicSites++;
+                }
+                case SHOP -> shops++;
+                case SCHOOL -> schools++;
+                case HOSPITAL -> hospitals++;
+                case LAMP -> lamps++;
+                case TREE -> trees++;
+                default -> { }
+            }
+        }
+        s.houses = houses;
+        s.constructionSites = sites;
+        s.civicSites = civicSites;
+        s.housesBuilt = housesBuilt;
+        s.vacantHouses = vacantHomes;
+        s.shops = shops;
+        s.schools = schools;
+        s.hospitals = hospitals;
+        s.lamps = lamps;
+        s.trees = trees;
+        s.litShare = homeShare(true);
+        s.greenShare = homeShare(false);
+        s.civicBuilt = civicBuilt;
+        s.lampsBuilt = lampsBuilt;
+        s.treesPlanted = treesPlanted;
+        s.strolls = strolls;
+
+        s.avgQueue = dayQueueSamples > 0 ? dayQueueSum / dayQueueSamples : 0;
+        s.maxQueue = dayQueueMax;
+
+        s.births = births;
+        s.deaths = deaths;
+        s.starvationDeaths = starvationDeaths;
+        s.purchases = purchases;
+        s.purchasedUnits = purchasedUnits;
+        s.meals = meals;
+        s.giveups = giveups;
+        s.stockouts = stockouts;
+        s.cashierAbsentTicks = cashierAbsentTicks;
+        s.conversations = conversations;
+        s.ties = ties;
+        s.hires = hires;
+        s.producedFood = producedFood;
+        s.consumedFood = consumedFood;
+        s.unpaidWages = unpaidWages;
+        s.priceMin = priceMin;
+        s.priceMax = priceMax;
+        return s;
+    }
+
+    private static double gini(double[] values, int n) {
+        if (n <= 0) return 0;
+        Arrays.sort(values, 0, n);
+        double sum = 0;
+        for (int i = 0; i < n; i++) sum += values[i];
+        if (sum <= 1e-12) return 0;
+        double weighted = 0;
+        for (int i = 0; i < n; i++) weighted += (i + 1.0) * values[i];
+        return Math.max(0, (2.0 * weighted) / (n * sum) - (n + 1.0) / n);
+    }
+
+    /** Throws IllegalStateException if the books do not balance or references are broken. */
+    public void checkInvariants() {
+        double money = 0;
+        for (Household hh : households) money += hh.money;
+        for (Org org : orgs) money += org.cash;
+        money += treasury;
+        double expectedMoney = initialMoney - worksSpent; // public works are paid outside the town for materials and contractors
+        if (Math.abs(money - expectedMoney) > 1e-6 * Math.max(1.0, Math.abs(expectedMoney))) {
+            throw new IllegalStateException("Money invariant broken at tick " + tick + ": " + money + " vs " + expectedMoney);
+        }
+        double food = 0;
+        for (Household hh : households) food += hh.food;
+        for (Org org : orgs) food += org.stock;
+        double expectedFood = initialFood + producedFood - consumedFood - spoiledFood;
+        if (Math.abs(food - expectedFood) > 1e-6 * Math.max(1.0, Math.abs(expectedFood))) {
+            throw new IllegalStateException("Food invariant broken at tick " + tick + ": " + food + " vs " + expectedFood);
+        }
+        for (Household hh : households) {
+            if (hh.money < -1e-9 || hh.food < -1e-9) {
+                throw new IllegalStateException("Negative household balance at tick " + tick + " hh " + hh.id);
+            }
+        }
+        for (Org org : orgs) {
+            if (org.stock < -1e-9) {
+                throw new IllegalStateException("Negative org stock at tick " + tick + " org " + org.id);
+            }
+            for (int i = 0; i < org.slots.size(); i++) {
+                Org.Slot sl = org.slots.get(i);
+                if (sl.workerId >= 0) {
+                    Agent w = agents.get(sl.workerId);
+                    if (!w.alive || w.jobOrg != org.id || w.jobSlot != i) {
+                        throw new IllegalStateException("Slot/worker mismatch at tick " + tick + " org " + org.id);
+                    }
+                }
+            }
+        }
+        for (Agent a : agents) {
+            if (!a.alive) continue;
+            if (a.inQueue) {
+                if (a.task.type != TaskType.BUY || a.task.orgId < 0) {
+                    throw new IllegalStateException("inQueue without BUY task, agent " + a.id + " at tick " + tick);
+                }
+                Org shop = orgs.get(a.task.orgId);
+                if (a.task.phase == Task.WAITING && !shop.queue.contains(a.id)) {
+                    throw new IllegalStateException("Waiting agent is not in queue, agent " + a.id + " at tick " + tick);
+                }
+            }
+            if (a.task.type == TaskType.BUY && a.task.phase == Task.IN_SERVICE) {
+                if (a.task.cashierId < 0) throw new IllegalStateException("IN_SERVICE without cashier, agent " + a.id);
+                Agent cashier = agents.get(a.task.cashierId);
+                if (!cashier.alive || cashier.servingBuyerId != a.id) {
+                    throw new IllegalStateException("Broken service link, buyer " + a.id + " at tick " + tick);
+                }
+            }
+            if (a.servingBuyerId >= 0) {
+                Agent b = agents.get(a.servingBuyerId);
+                if (!b.alive || b.task.type != TaskType.BUY || b.task.phase != Task.IN_SERVICE || b.task.cashierId != a.id) {
+                    throw new IllegalStateException("Broken cashier->buyer link, cashier " + a.id + " at tick " + tick);
+                }
+            }
+        }
+    }
+
+    // =====================================================================
+    // Summary
+    // =====================================================================
+
+    public RunSummary summary() {
+        RunSummary r = new RunSummary();
+        int n = daily.size();
+        r.days = n;
+        if (n == 0) return r;
+        int window = Math.min(30, n);
+
+        double sat = 0, en = 0, mood = 0, trust = 0, griev = 0, agg = 0, gini = 0, price = 0, stock = 0;
+        double pop = 0, adults = 0, employed = 0, vac = 0;
+        for (int i = n - window; i < n; i++) {
+            DailySnapshot s = daily.get(i);
+            sat += s.meanSatiety;
+            en += s.meanEnergy;
+            mood += s.meanMood;
+            trust += s.meanTrust;
+            griev += s.meanGrievance;
+            agg += s.aggrievedShare;
+            gini += s.giniMoney;
+            price += s.priceAvg;
+            stock += s.shopStock;
+            pop += s.population;
+            adults += s.adults;
+            employed += s.employed;
+            vac += s.vacancies;
+        }
+        double w = 1.0 / window;
+        r.satietyEnd = sat * w;
+        r.energyEnd = en * w;
+        r.moodEnd = mood * w;
+        r.trustEnd = trust * w;
+        r.grievanceEnd = griev * w;
+        r.aggrievedShareEnd = agg * w;
+        r.giniEnd = gini * w;
+        r.priceEnd = price * w;
+        r.shopStockEnd = stock * w;
+        r.populationEnd = (int) Math.round(pop * w);
+        r.adultsEnd = (int) Math.round(adults * w);
+        r.employedEnd = (int) Math.round(employed * w);
+        r.unemployedRateEnd = r.adultsEnd > 0 ? Math.max(0, r.adultsEnd - r.employedEnd) / (double) r.adultsEnd : 0;
+
+        double sSat = 0, sMood = 0, sTrust = 0, sGriev = 0, sAgg = 0, sQueue = 0, sPrice = 0;
+        int qMax = 0;
+        int volatileDays = 0;
+        int badWeatherDays = 0;
+        double prevPrice = Double.NaN;
+        for (int i = 0; i < n; i++) {
+            DailySnapshot s = daily.get(i);
+            if (s.weather == Weather.STORM || s.weather == Weather.DROUGHT || s.weather == Weather.FROST) badWeatherDays++;
+            sSat += s.meanSatiety;
+            sMood += s.meanMood;
+            sTrust += s.meanTrust;
+            sGriev += s.meanGrievance;
+            sAgg += s.aggrievedShare;
+            sQueue += s.avgQueue;
+            sPrice += s.priceAvg;
+            if (s.maxQueue > qMax) qMax = s.maxQueue;
+            if (!Double.isNaN(prevPrice) && prevPrice > 0 && Math.abs(s.priceAvg - prevPrice) / prevPrice > 0.10) volatileDays++;
+            prevPrice = s.priceAvg;
+        }
+        double inv = 1.0 / n;
+        r.meanSatiety = sSat * inv;
+        r.meanMood = sMood * inv;
+        r.meanTrust = sTrust * inv;
+        r.meanGrievance = sGriev * inv;
+        r.meanAggrievedShare = sAgg * inv;
+        r.avgQueue = sQueue * inv;
+        r.maxQueue = qMax;
+        r.priceAvg = priceSamples > 0 ? priceAccum / priceSamples : 0;
+        r.priceMin = priceSamples > 0 ? priceMin : 0;
+        r.priceMax = priceSamples > 0 ? priceMax : 0;
+        r.volatilePriceDayShare = (double) volatileDays / Math.max(1, n - 1);
+        r.badWeatherShare = (double) badWeatherDays / n;
+
+        r.births = births;
+        r.deaths = deaths;
+        r.starvationDeaths = starvationDeaths;
+        r.purchases = purchases;
+        r.purchasedPerDay = purchases * inv;
+        r.meals = meals;
+        r.giveups = giveups;
+        r.stockouts = stockouts;
+        r.cashierAbsentTicks = cashierAbsentTicks;
+        r.producedFood = producedFood;
+        r.consumedFood = consumedFood;
+        r.conversations = conversations;
+        r.ties = ties;
+        r.hires = hires;
+        r.unpaidWages = unpaidWages;
+        DailySnapshot last = daily.get(n - 1);
+        r.householdsEnd = last.households;
+        r.moneyTotal = last.moneyTotal;
+        r.treasuryEnd = last.treasury;
+        r.taxes = last.taxes;
+        r.allowance = last.allowance;
+        r.housingTax = last.housingTax;
+        r.homelessEnd = last.homeless;
+        r.evictions = evictions;
+        r.sickEnd = last.sick;
+        r.illnessCases = last.illnessCases;
+        r.illnessDeaths = last.illnessDeaths;
+        r.healedCases = healedCases;
+        r.treatmentFees = treatmentFees;
+        r.housesEnd = last.houses;
+        r.constructionSitesEnd = last.constructionSites;
+        r.housesBuilt = housesBuilt;
+        r.shopsEnd = last.shops;
+        r.schoolsEnd = last.schools;
+        r.hospitalsEnd = last.hospitals;
+        r.lampsEnd = last.lamps;
+        r.treesEnd = last.trees;
+        r.litShareEnd = last.litShare;
+        r.greenShareEnd = last.greenShare;
+        r.civicBuilt = civicBuilt;
+        r.lampsBuilt = lampsBuilt;
+        r.treesPlanted = treesPlanted;
+        r.strolls = strolls;
+        r.citizensEnd = last.citizens;
+        r.schoolKidsEnd = last.schoolKids;
+        r.registrations = registrations;
+        r.foodTotal = last.foodTotal;
+        r.meanCraft = last.meanCraft;
+        r.meanKnowledge = last.meanKnowledge;
+        r.meanAge = last.meanAge;
+        r.meanFriends = last.meanFriends;
+        return r;
+    }
+
+    public static double clamp(double v, double lo, double hi) {
+        return v < lo ? lo : (v > hi ? hi : v);
+    }
+}

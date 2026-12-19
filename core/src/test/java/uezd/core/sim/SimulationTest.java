@@ -1,0 +1,829 @@
+package uezd.core.sim;
+
+import org.junit.jupiter.api.Test;
+import uezd.core.Params;
+import uezd.core.model.Agent;
+import uezd.core.model.Building;
+import uezd.core.model.Household;
+import uezd.core.model.Org;
+import uezd.core.model.Task;
+import uezd.core.model.TaskType;
+import uezd.core.params.ParamLoader;
+
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Map;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+class SimulationTest {
+
+    private static Params params(String... overrides) {
+        return ParamLoader.load(null, List.of(overrides));
+    }
+
+    @Test
+    void sameSeedGivesIdenticalRun() {
+        Params p = new Params();
+        Simulation a = new Simulation(p, 7);
+        Simulation b = new Simulation(new Params(), 7);
+        a.runDays(120);
+        b.runDays(120);
+        Map<String, Object> ma = a.summary().toMap();
+        Map<String, Object> mb = b.summary().toMap();
+        assertEquals(ma, mb);
+        assertEquals(a.tick, b.tick);
+        assertEquals(a.agents.size(), b.agents.size());
+        for (int i = 0; i < a.agents.size(); i++) {
+            assertEquals(a.agents.get(i).x, b.agents.get(i).x, 0.0);
+            assertEquals(a.agents.get(i).y, b.agents.get(i).y, 0.0);
+            assertEquals(a.agents.get(i).satiety, b.agents.get(i).satiety, 0.0);
+        }
+    }
+
+    @Test
+    void differentSeedsGiveDifferentRuns() {
+        Simulation a = new Simulation(new Params(), 1);
+        Simulation b = new Simulation(new Params(), 2);
+        a.runDays(60);
+        b.runDays(60);
+        assertNotEquals(a.summary().toMap(), b.summary().toMap());
+    }
+
+    @Test
+    void invariantsHoldForTwoYears() {
+        Simulation sim = new Simulation(new Params(), 1);
+        sim.runDays(720);
+        // checkInvariants() is called after every simulated day inside endOfDay();
+        // if something leaked, the run would already have thrown. Validate the books explicitly too:
+        double money = 0;
+        for (var hh : sim.households) money += hh.money;
+        for (var org : sim.orgs) money += org.cash;
+        money += sim.treasury;
+        // every coin stays in the town except what the treasury paid outside for public works (materials, contractors)
+        assertEquals(sim.initialMoney - sim.worksSpent, money, 1e-6 * Math.max(1.0, sim.initialMoney));
+        double food = 0;
+        for (var hh : sim.households) food += hh.food;
+        for (var org : sim.orgs) food += org.stock;
+        assertEquals(sim.initialFood + sim.producedFood - sim.consumedFood - sim.spoiledFood, food,
+                1e-6 * Math.max(1.0, sim.initialFood + sim.producedFood));
+    }
+
+    @Test
+    void invariantsHoldAcrossExtremeParameters() {
+        String[][] variants = {
+                {"market.foodPriceStart=3"},
+                {"market.foodPriceStart=20"},
+                {"kinds.farm.wagePerHour=1.0"},
+                {"kinds.shop.slots=1"},
+                {"market.priceAdjustIntervalTicks=144", "market.foodPriceStart=9"},
+                {"population.birthsEnabled=false"},
+                {"population.birthChancePerDay=0.005"},
+                {"social.talkChancePerAgent=0.5"},
+                {"sim.decisionNoise=40"},
+        };
+        for (String[] v : variants) {
+            Simulation sim = new Simulation(params(v), 3);
+            sim.runDays(180);
+            sim.checkInvariants();
+            assertTrue(sim.agents.size() > 0, "some agent must survive in variant " + String.join(",", v));
+        }
+    }
+
+    @Test
+    void defaultTownLivesAndTrades() {
+        Simulation sim = new Simulation(new Params(), 1);
+        sim.runDays(360);
+        RunSummary s = sim.summary();
+        assertEquals(360, s.days);
+        assertTrue(s.purchases > 1000, "people must buy food: " + s.purchases);
+        assertTrue(s.meals > 10000, "people must eat: " + s.meals);
+        assertTrue(s.producedFood > 1000, "farms must produce: " + s.producedFood);
+        assertTrue(s.conversations > 1000, "people must talk: " + s.conversations);
+        assertTrue(s.populationEnd > 250, "the town must survive: " + s.populationEnd);
+        assertTrue(s.satietyEnd > 50, "people must be fed: " + s.satietyEnd);
+        assertTrue(s.starvationDeaths <= 5, "default parameters should keep starvation marginal: " + s.starvationDeaths);
+    }
+
+    @Test
+    void slotsAndJobsStayConsistent() {
+        Simulation sim = new Simulation(new Params(), 4);
+        sim.runDays(200);
+        for (var org : sim.orgs) {
+            for (int i = 0; i < org.slots.size(); i++) {
+                var sl = org.slots.get(i);
+                if (sl.workerId >= 0) {
+                    var w = sim.agents.get(sl.workerId);
+                    assertTrue(w.alive);
+                    assertEquals(org.id, w.jobOrg);
+                    assertEquals(i, w.jobSlot);
+                }
+            }
+        }
+        int employed = 0;
+        for (var a : sim.agents) if (a.alive && a.jobOrg >= 0) employed++;
+        assertEquals(sim.daily.get(sim.daily.size() - 1).employed, employed);
+    }
+
+    @Test
+    void lowWagesWithoutAllowanceCauseHardship() {
+        Simulation normal = new Simulation(new Params(), 2);
+        Simulation poor = new Simulation(params("kinds.farm.wagePerHour=1.5", "fiscal.childAllowancePerDay=0"), 2);
+        normal.runDays(360);
+        poor.runDays(360);
+        assertTrue(poor.summary().meanGrievance > normal.summary().meanGrievance + 5,
+                "low wages must produce more grievance");
+        assertTrue(poor.summary().starvationDeaths > 100, "1.5 coins/hour without child allowance must cause famine");
+        assertTrue(normal.summary().starvationDeaths <= 5, "the default town must not starve: " + normal.summary().starvationDeaths);
+    }
+
+    @Test
+    void taxesAndAllowanceFlowThroughTreasury() {
+        Simulation taxed = new Simulation(params("fiscal.taxRate=0.3"), 1);
+        taxed.runDays(60);
+        assertTrue(taxed.taxesCollected > 5000, "taxes must be collected: " + taxed.taxesCollected);
+        assertTrue(taxed.allowancePaid > 0, "child allowance must be paid from the treasury");
+        Simulation noTax = new Simulation(params("fiscal.taxRate=0"), 1);
+        noTax.runDays(60);
+        assertEquals(0.0, noTax.taxesCollected, 1e-9);
+        double hhTaxed = 0, hhNoTax = 0;
+        for (var h : taxed.households) hhTaxed += h.money;
+        for (var h : noTax.households) hhNoTax += h.money;
+        assertTrue(hhTaxed < hhNoTax, "with income tax households keep less cash on hand");
+    }
+
+    @Test
+    void propertyTaxCanLeadToEvictionAndHomelessness() {
+        Simulation sim = new Simulation(params(
+                "fiscal.housingTaxPerDay=10", "fiscal.evictionArrears=1",
+                "fiscal.childAllowancePerDay=0", "fiscal.taxRate=0"), 1);
+        sim.runDays(120);
+        assertTrue(sim.evictions > 0, "a heavy property tax must evict families: " + sim.evictions);
+        assertTrue(sim.summary().homelessEnd > 0, "evicted families stay homeless at least for a while");
+        sim.checkInvariants();
+    }
+
+    @Test
+    void calendarMovesThroughDaysMonthsAndYears() {
+        Simulation sim = new Simulation(new Params(), 1);
+        assertEquals(1, sim.yearNumber());
+        assertEquals("1 марта, год 1", sim.dateLabel());
+        sim.runDays(30);
+        assertEquals("1 апреля, год 1", sim.dateLabel());
+        sim.runDays(15);
+        assertEquals("16 апреля, год 1", sim.dateLabel());
+        sim.runDays(315);
+        assertEquals("1 марта, год 2", sim.dateLabel());
+        sim.runDays(400);
+        assertTrue(sim.yearNumber() >= 3, "year counter must advance: " + sim.yearNumber());
+    }
+
+    @Test
+    void childrenGrowGoToSchoolAndRegisterAsCitizens() {
+        Simulation sim = new Simulation(new Params(), 1);
+        sim.runDays(1080);
+        RunSummary s = sim.summary();
+        assertTrue(s.registrations > 0, "young adults must register as citizens: " + s.registrations);
+        assertTrue(s.schoolKidsEnd > 20, "school-age children must exist: " + s.schoolKidsEnd);
+        assertTrue(s.meanKnowledge > 30, "school must raise knowledge: " + s.meanKnowledge);
+        int unregisteredAdults = 0;
+        for (var a : sim.agents) if (a.alive && a.age >= 18 && !a.citizen) unregisteredAdults++;
+        assertTrue(unregisteredAdults <= 5, "almost all adults must be registered: " + unregisteredAdults);
+        Simulation off = new Simulation(params("kinds.school.initialCount=0", "kinds.hall.initialCount=0", "town.civicEnabled=false"), 1);
+        off.runDays(1080);
+        assertEquals(0, off.summary().registrations);
+        assertTrue(s.meanKnowledge > off.summary().meanKnowledge + 1.0,
+                "school must add knowledge: " + s.meanKnowledge + " vs " + off.summary().meanKnowledge);
+    }
+
+    @Test
+    void weatherChangesOverTheYearAndCanBeDisabled() {
+        Simulation sim = new Simulation(new Params(), 1);
+        sim.runDays(360);
+        java.util.HashSet<uezd.core.model.Weather> kinds = new java.util.HashSet<>();
+        for (DailySnapshot s : sim.daily) kinds.add(s.weather);
+        assertTrue(kinds.size() >= 4, "weather must vary through the year: " + kinds);
+        assertTrue(sim.summary().badWeatherShare > 0.03, "harsh weather must happen: " + sim.summary().badWeatherShare);
+        Simulation off = new Simulation(params("nature.enabled=false"), 1);
+        off.runDays(60);
+        for (DailySnapshot s : off.daily) assertEquals(uezd.core.model.Weather.CLEAR, s.weather);
+    }
+
+    @Test
+    void memoryAndRelationsAppear() {
+        Simulation sim = new Simulation(new Params(), 1);
+        sim.runDays(90);
+        int withMemory = 0, withFriends = 0, withOpinions = 0;
+        double tie = sim.p.social.tieThreshold;
+        for (var a : sim.agents) {
+            if (!a.alive) continue;
+            if (a.memCount > 0) withMemory++;
+            if (!a.opinions.isEmpty()) withOpinions++;
+            for (Float v : a.opinions.values()) if (v >= tie) { withFriends++; break; }
+        }
+        assertTrue(withMemory > 50, "agents remember events: " + withMemory);
+        assertTrue(withOpinions > 50, "agents know each other: " + withOpinions);
+        assertTrue(withFriends > 10, "friendships form: " + withFriends);
+    }
+
+    // ------------------------------------------------------------------
+    // Speed presets, smooth rendering data, illness
+    // ------------------------------------------------------------------
+
+    @Test
+    void speedPresetsMatchRealTimeProportions() {
+        assertEquals(0.0, SimSpeed.PAUSE.ticksPerSecond(144), 0.0);
+        assertEquals(1.0 / 600.0, SimSpeed.SECOND.ticksPerSecond(144), 1e-12);
+        assertEquals(0.1, SimSpeed.MINUTE.ticksPerSecond(144), 1e-12);
+        assertEquals(6.0, SimSpeed.HOUR.ticksPerSecond(144), 1e-12);
+        assertEquals(144.0, SimSpeed.DAY.ticksPerSecond(144), 1e-12);
+        assertEquals(1008.0, SimSpeed.WEEK.ticksPerSecond(144), 1e-12);
+        assertEquals(4320.0, SimSpeed.MONTH.ticksPerSecond(144), 1e-12);
+        assertEquals(51840.0, SimSpeed.YEAR.ticksPerSecond(144), 1e-12, "a 360-day year per second");
+        assertEquals(12 * SimSpeed.MONTH.ticksPerSecond(144), SimSpeed.YEAR.ticksPerSecond(144), 1e-12);
+        // the labels are honest proportions of each other
+        assertEquals(60 * SimSpeed.SECOND.ticksPerSecond(144), SimSpeed.MINUTE.ticksPerSecond(144), 1e-12);
+        assertEquals(60 * SimSpeed.MINUTE.ticksPerSecond(144), SimSpeed.HOUR.ticksPerSecond(144), 1e-12);
+        assertEquals(24 * SimSpeed.HOUR.ticksPerSecond(144), SimSpeed.DAY.ticksPerSecond(144), 1e-12);
+        assertEquals(7 * SimSpeed.DAY.ticksPerSecond(144), SimSpeed.WEEK.ticksPerSecond(144), 1e-12);
+        assertEquals(30 * SimSpeed.DAY.ticksPerSecond(144), SimSpeed.MONTH.ticksPerSecond(144), 1e-12);
+        // with a finer tick (24 s each) an hour per second is 150 ticks/s, but still exactly 3600 simulated seconds/s
+        assertEquals(150.0, SimSpeed.HOUR.ticksPerSecond(3600), 1e-9);
+        assertEquals(3600.0, SimSpeed.DAY.ticksPerSecond(3600), 1e-9);
+        assertEquals(3600.0, SimSpeed.HOUR.ticksPerSecond(3600) * 86400.0 / 3600.0, 1e-9);
+        assertEquals(86400.0, SimSpeed.DAY.ticksPerSecond(3600) * 86400.0 / 3600.0, 1e-9);
+        assertEquals(SimSpeed.DAY, SimSpeed.byIndex(4));
+        assertEquals(SimSpeed.MONTH, SimSpeed.byIndex(6));
+        assertEquals(SimSpeed.YEAR, SimSpeed.byIndex(99));
+    }
+
+    @Test
+    void previousPositionsAreLatchedEveryTickForSmoothRendering() {
+        Simulation sim = new Simulation(new Params(), 1);
+        double maxStep = sim.p.sim.walkCellsPerTick
+                * (1.0 + sim.p.sim.pathSpeedBonus + sim.p.sim.streetSpeedBonus) + 1e-9;
+        assertTrue(sim.p.sim.walkCellsPerTick >= 10.0,
+                "a brisk natural walk at 1 s/s: " + sim.p.sim.walkCellsPerTick + " cells per 10-minute tick");
+        sim.step();
+        sim.step();
+        int moved = 0;
+        for (var a : sim.agents) {
+            if (!a.alive) continue;
+            assertTrue(Double.isFinite(a.prevX) && Double.isFinite(a.prevY));
+            double d = Math.hypot(a.x - a.prevX, a.y - a.prevY);
+            if (d > 1e-9) moved++;
+            assertTrue(d <= maxStep, "one tick must not move an agent farther than its walking step: " + d);
+        }
+        assertTrue(moved > 0, "some agents must be walking on the first ticks");
+        sim.runDays(1);
+        for (var a : sim.agents) {
+            if (!a.alive) continue;
+            double d = Math.hypot(a.x - a.prevX, a.y - a.prevY);
+            assertTrue(d <= maxStep, "tick movement must stay bounded for interpolation: " + d);
+        }
+        // a newborn starts exactly at home (no interpolation streak from the map corner)
+        for (var a : sim.agents) {
+            if (a.alive && a.age == 0.0) assertEquals(a.x, a.prevX, 1e-9);
+        }
+    }
+
+    @Test
+    void illnessRunsItsCourseAndGrantsImmunity() {
+        Params p = params("health.fallIllPerDay=1.0", "health.sickDurationDays=3", "health.immunityDays=30",
+                "health.infectionPerTalk=0.0", "health.badWeatherFactor=1.0", "health.hungryFactor=1.0",
+                "health.childFactor=1.0", "health.elderFactor=1.0", "health.sickRestBonus=0",
+                "health.sickWorkPenalty=0", "population.birthsEnabled=false");
+        Simulation sim = new Simulation(p, 1);
+        sim.runDays(1);
+        int sick = sim.sickCount();
+        assertTrue(sick > 300, "everyone falls ill on day 1: " + sick);
+        assertEquals(sick, sim.illnessCases);
+        sim.runDays(3);
+        assertEquals(0, sim.sickCount(), "illness must end after sickDurationDays");
+        int immune = 0;
+        for (var a : sim.agents) if (a.alive && a.immuneUntilTick > sim.tick) immune++;
+        assertTrue(immune > 300, "recovered agents are immune: " + immune);
+        long casesAfterRecovery = sim.illnessCases;
+        sim.runDays(20);
+        assertEquals(casesAfterRecovery, sim.illnessCases, "no new cases during immunity");
+        sim.runDays(15);
+        assertTrue(sim.illnessCases > casesAfterRecovery, "immunity expires and new cases appear");
+    }
+
+    @Test
+    void infectionSpreadsThroughConversations() {
+        Params base = params("health.fallIllPerDay=0.0", "health.sickDurationDays=1000",
+                "health.infectionPerTalk=0.5", "kinds.hospital.initialCount=0", "population.birthsEnabled=false");
+        Simulation sim = new Simulation(base, 1);
+        var zero = sim.agents.get(0);
+        zero.sick = true;
+        zero.sickUntilTick = sim.tick + 1000L * sim.ticksPerDay;
+        sim.illnessCases = 1;
+        sim.runDays(6);
+        assertTrue(sim.illnessCases > 1, "a sick resident must infect others in conversations: " + sim.illnessCases);
+
+        Simulation closed = new Simulation(params("health.fallIllPerDay=0.0", "health.infectionPerTalk=0.0",
+                "kinds.hospital.initialCount=0", "population.birthsEnabled=false"), 1);
+        var z2 = closed.agents.get(0);
+        z2.sick = true;
+        z2.sickUntilTick = closed.tick + 1000L * closed.ticksPerDay;
+        closed.illnessCases = 1;
+        closed.runDays(6);
+        assertEquals(1, closed.illnessCases, "with infectionPerTalk=0 nobody else gets ill");
+
+        Simulation off = new Simulation(params("health.enabled=false", "health.fallIllPerDay=1.0"), 1);
+        off.runDays(10);
+        assertEquals(0, off.illnessCases);
+        assertEquals(0, off.sickCount());
+    }
+
+    @Test
+    void hospitalTreatsTheSickForAFee() {
+        String[] base = {"health.fallIllPerDay=1.0", "health.infectionPerTalk=0.0", "health.sickDurationDays=30",
+                "health.badWeatherFactor=1.0", "health.hungryFactor=1.0", "health.childFactor=1.0",
+                "health.elderFactor=1.0", "kinds.hospital.fee=2.0", "population.birthsEnabled=false"};
+        Simulation sim = new Simulation(params(base), 1);
+        // doctors themselves stay immune in this test, otherwise in an all-sick town nobody would be on duty
+        for (Org org : sim.orgs) {
+            if (org.type != Org.Type.HEALER) continue;
+            for (Org.Slot sl : org.slots) {
+                if (sl.workerId >= 0) sim.agents.get(sl.workerId).immuneUntilTick = sim.tick + 1000L * sim.ticksPerDay;
+            }
+        }
+        sim.runDays(1); // everyone else falls ill at the end of the first day
+        int sick = sim.sickCount();
+        assertTrue(sick > 300, "everyone is ill: " + sick);
+        sim.runDays(2);
+        assertTrue(sim.healedCases > 250, "doctors must treat the sick: " + sim.healedCases);
+        assertTrue(sim.sickCount() < sick / 3, "most patients recover quickly after treatment: " + sim.sickCount());
+        assertTrue(sim.treatmentFees > 500, "patients pay the treatment fee: " + sim.treatmentFees);
+        sim.checkInvariants();
+
+        String[] noHosp = java.util.Arrays.copyOf(base, base.length + 1);
+        noHosp[base.length] = "kinds.hospital.initialCount=0";
+        Simulation off = new Simulation(params(noHosp), 1);
+        off.runDays(3);
+        assertEquals(0, off.healedCases, "without a hospital nobody is treated");
+        assertTrue(off.sickCount() > 300, "without treatment the illness runs its full course: " + off.sickCount());
+    }
+
+    @Test
+    void naturalDailyRhythmsStaggerSleepAndWorkLeaving() {
+        Simulation sim = new Simulation(new Params(), 1);
+        double minC = 1e9, maxC = -1e9;
+        int minLead = Integer.MAX_VALUE, maxLead = Integer.MIN_VALUE;
+        for (Agent a : sim.agents) {
+            if (!a.alive || a.age < sim.p.population.workAge) continue;
+            minC = Math.min(minC, a.rhythm());
+            maxC = Math.max(maxC, a.rhythm());
+            int lead = sim.workLeadTicks(a);
+            assertTrue(lead >= 0 && lead <= sim.p.sim.preWorkTicks * sim.p.utility.leaveEarlyMaxFactor + 1);
+            minLead = Math.min(minLead, lead);
+            maxLead = Math.max(maxLead, lead);
+        }
+        assertTrue(maxC - minC > 0.8, "people must have different daily rhythms: " + minC + ".." + maxC);
+        assertTrue(maxLead - minLead >= 4, "people must leave for work at different times: " + minLead + ".." + maxLead);
+
+        // the rhythm is derived from character (no separate number): wilful + anxious -> lark, sociable + easy-going -> owl
+        Agent lark = sim.agents.get(0), owl = sim.agents.get(1);
+        lark.will = 0.95; lark.anxiety = 0.95; lark.sociability = 0.05; lark.intellect = 0.2;
+        owl.will = 0.05; owl.sociability = 0.95; owl.intellect = 0.9; owl.anxiety = 0.05;
+        assertTrue(lark.rhythm() < -0.6, "wilful and anxious character is an early bird: " + lark.rhythm());
+        assertTrue(owl.rhythm() > 0.6, "sociable and easy-going character is a night owl: " + owl.rhythm());
+        int shift = sim.p.utility.chronotypeShiftTicks;
+        int evening = Math.floorMod(sim.p.utility.nightStartHour * 6 - shift + 2, sim.ticksPerDay);
+        int morning = Math.floorMod(sim.p.utility.nightEndHour * 6 + shift - 2, sim.ticksPerDay);
+        assertTrue(sim.isNightFor(lark, evening), "early bird is already asleep in the evening");
+        assertFalse(sim.isNightFor(owl, evening), "night owl is still awake in the evening");
+        assertFalse(sim.isNightFor(lark, morning), "early bird is already up in the morning");
+        assertTrue(sim.isNightFor(owl, morning), "night owl is still asleep in the morning");
+        sim.runDays(3);
+        sim.checkInvariants();
+    }
+
+    // ------------------------------------------------------------------
+    // Town plan, streets and construction
+    // ------------------------------------------------------------------
+
+    private static boolean touchesStreet(Simulation sim, int x, int y) {
+        int m = sim.mapSize;
+        return sim.street[(y + 1) * m + x] || sim.street[(y - 1) * m + x]
+                || sim.street[y * m + x + 1] || sim.street[y * m + x - 1];
+    }
+
+    @Test
+    void townPlanLaysStreetsSquareAndStreetFrontHouses() {
+        Simulation sim = new Simulation(new Params(), 1);
+        int streets = 0, plaza = 0;
+        for (int i = 0; i < sim.street.length; i++) {
+            if (sim.street[i]) streets++;
+            if (sim.plaza[i]) plaza++;
+        }
+        assertTrue(streets > 150, "the plan must lay a street network: " + streets);
+        int sr = sim.p.world.squareRadius;
+        assertTrue(plaza >= (2 * sr + 1) * (2 * sr + 1) - 5, "central square paving: " + plaza);
+        int houses = 0;
+        for (Building b : sim.buildings) {
+            assertFalse(sim.water[b.y * sim.mapSize + b.x], "building must not stand in the river");
+            if (b.type == Building.Type.HOUSE) {
+                houses++;
+                assertTrue(touchesStreet(sim, b.x, b.y), "house at " + b.x + "," + b.y + " must front a street");
+            }
+        }
+        assertEquals(sim.p.population.initialHouseholds, houses);
+        // civic buildings stand on the central square
+        int cx = sim.mapSize / 2, cy = sim.mapSize / 2;
+        for (int oi : new int[]{sim.shopIds[0], sim.townHallIds[0], sim.schoolIds[0]}) {
+            Building b = sim.buildings.get(sim.orgs.get(oi).buildingId);
+            assertTrue(Math.abs(b.x - cx) <= sr && Math.abs(b.y - cy) <= sr,
+                    "civic building must be on the square: " + b.x + "," + b.y);
+        }
+        // founders' construction sites exist with a staffed builders' brigade
+        int sites = 0;
+        for (Building b : sim.buildings) {
+            if (b.type != Building.Type.CONSTRUCTION) continue;
+            sites++;
+            Org org = sim.orgs.get(b.orgId);
+            assertEquals(Org.Type.BUILDER, org.type);
+            assertTrue(org.filledSlots() > 0, "brigade must be hired at the start");
+            assertTrue(touchesStreet(sim, b.x, b.y), "construction site must front a street");
+        }
+        assertEquals(sim.p.construction.initialSites, sites);
+    }
+
+    @Test
+    void constructionSitesGrowIntoHousesWithBuilders() {
+        Simulation sim = new Simulation(params("kinds.house.workHours=8"), 1);
+        sim.runDays(12);
+        RunSummary s = sim.summary();
+        assertEquals(2, s.housesBuilt, "both founders' sites must be finished: " + s.housesBuilt);
+        assertEquals(0, s.constructionSitesEnd);
+        assertEquals(sim.p.population.initialHouseholds + 2, s.housesEnd);
+        sim.checkInvariants();
+        for (Building b : sim.buildings) {
+            if (b.orgId < 0 || b.type == Building.Type.CONSTRUCTION) continue;
+            Org org = sim.orgs.get(b.orgId);
+            if (org.type == Org.Type.BUILDER) assertEquals(0, org.filledSlots(), "brigade is disbanded after completion");
+        }
+        // disabled construction: no sites, no new houses
+        Simulation off = new Simulation(params("construction.enabled=false"), 1);
+        off.runDays(12);
+        assertEquals(0, off.summary().housesBuilt);
+        assertEquals(off.p.population.initialHouseholds, off.summary().housesEnd);
+        assertEquals(0, off.summary().constructionSitesEnd);
+    }
+
+    @Test
+    void grownChildGetsANewHouseAndStartsOwnHousehold() {
+        Params p = params("construction.initialSites=0", "construction.wagePerHour=6.0",
+                "kinds.house.workHours=4", "kinds.house.cost=80", "construction.leaveReserve=10",
+                "kinds.house.maxSites=1", "population.birthsEnabled=false");
+        Simulation sim = new Simulation(p, 1);
+        // find a family with savings and a child living with a parent; the child becomes a grown-up
+        Household family = null;
+        Agent child = null;
+        for (Household h : sim.households) {
+            if (h.homeBuilding < 0 || h.money < 95 || h.members.size() < 2) continue;
+            for (int id : h.members) {
+                Agent a = sim.agents.get(id);
+                if (!a.alive || a.parentId < 0 || a.parentId >= sim.agents.size()) continue;
+                Agent parent = sim.agents.get(a.parentId);
+                if (parent.alive && parent.householdId == h.id) { child = a; break; }
+            }
+            if (child != null) { family = h; break; }
+        }
+        assertNotNull(family, "the town needs a family with a parent and a child");
+        child.age = 20.0; // the child has grown up
+        int familyId = family.id;
+        int oldHouseholds = sim.households.size();
+        int oldMembers = family.members.size();
+        sim.runDays(1);
+        Building site = null;
+        for (Building b : sim.buildings) {
+            if (b.type == Building.Type.CONSTRUCTION && b.plannedAgent == child.id) site = b;
+        }
+        assertNotNull(site, "the family commissions a house for its grown-up child");
+        assertTrue(site.progress < 1.0, "the site is not built in the same evening it is commissioned");
+        sim.runDays(10);
+        assertEquals(1, sim.summary().housesBuilt);
+        assertEquals(Building.Type.HOUSE, site.type);
+        assertEquals(oldHouseholds + 1, sim.households.size(), "a new household appears");
+        assertEquals(oldMembers - 1, family.members.size(), "the child leaves the parents' household");
+        int newHhId = child.householdId;
+        assertNotEquals(familyId, newHhId);
+        Household fresh = sim.households.get(newHhId);
+        assertEquals(site.id, fresh.homeBuilding, "the grown-up child lives in his own new house");
+        assertEquals(1, fresh.members.size());
+        assertTrue(fresh.money > 0, "the child takes a share of the family savings");
+        sim.checkInvariants();
+    }
+
+    // ------------------------------------------------------------------
+    // Municipal development: civic buildings, street lamps, trees, strolls
+    // ------------------------------------------------------------------
+
+    private static int countType(Simulation sim, Building.Type type) {
+        int n = 0;
+        for (Building b : sim.buildings) if (b.type == type) n++;
+        return n;
+    }
+
+    @Test
+    void municipalProgrammeBuildsCivicBuildingsAndAmenities() {
+        Params p = params("fiscal.treasuryInitial=5000", "fiscal.treasuryReserve=200",
+                "kinds.shop.workHours=8", "kinds.school.workHours=10", "kinds.hospital.workHours=12",
+                "kinds.lamp.workHours=1", "kinds.tree.workHours=1", "town.maxSites=3",
+                "town.treeMatureDays=10");
+        Simulation sim = new Simulation(p, 1);
+        assertEquals(2, sim.shopIds.length);
+        assertEquals(1, sim.schoolIds.length);
+        assertEquals(1, sim.hospitalIds.length);
+        assertEquals(0, countType(sim, Building.Type.LAMP) + countType(sim, Building.Type.TREE));
+        sim.runDays(45);
+        RunSummary s = sim.summary();
+        assertEquals(3, s.shopsEnd, "a third municipal shop is opened for the growing town");
+        assertEquals(2, s.schoolsEnd, "a second school for the pupils");
+        assertEquals(2, s.hospitalsEnd, "a second hospital for the residents");
+        assertEquals(3, sim.shopIds.length);
+        assertEquals(2, sim.schoolIds.length);
+        assertEquals(2, sim.hospitalIds.length);
+        // every registered id points to an organisation of the right kind in that building
+        for (int id : sim.shopIds) assertEquals(Org.Type.SHOP, sim.orgs.get(id).type);
+        for (int id : sim.schoolIds) assertEquals(Org.Type.SCHOOL, sim.orgs.get(id).type);
+        for (int id : sim.hospitalIds) assertEquals(Org.Type.HEALER, sim.orgs.get(id).type);
+        assertEquals(sim.shopIds.length, countType(sim, Building.Type.SHOP));
+        // amenities grow with the housing stock and cover a good share of homes
+        assertTrue(s.lampsEnd >= 6, "street lamps are put up: " + s.lampsEnd);
+        assertTrue(s.treesEnd >= 12, "trees are planted: " + s.treesEnd);
+        assertTrue(s.litShareEnd > 0.3, "lamps cover a share of homes: " + s.litShareEnd);
+        assertTrue(s.greenShareEnd > 0.3, "trees cover a share of homes: " + s.greenShareEnd);
+        double maxGrowth = 0;
+        for (Building b : sim.buildings) if (b.type == Building.Type.TREE) maxGrowth = Math.max(maxGrowth, b.growth);
+        assertTrue(maxGrowth > 0.5, "saplings grow into mature trees: " + maxGrowth);
+        assertTrue(s.civicBuilt >= 3, "civic construction counter: " + s.civicBuilt);
+        // the new civic buildings carry working seats (not just walls)
+        int seats = 0, filled = 0;
+        for (int id : sim.shopIds) { seats += sim.orgs.get(id).slots.size(); filled += sim.orgs.get(id).filledSlots(); }
+        for (int id : sim.schoolIds) { seats += sim.orgs.get(id).slots.size(); filled += sim.orgs.get(id).filledSlots(); }
+        for (int id : sim.hospitalIds) { seats += sim.orgs.get(id).slots.size(); filled += sim.orgs.get(id).filledSlots(); }
+        assertTrue(seats >= sim.shopIds.length * 4 + 2 + 2, "new seats exist: " + seats);
+        assertTrue(filled >= 12, "new seats are being filled: " + filled + " of " + seats);
+        sim.checkInvariants();
+    }
+
+    @Test
+    void civicWorksWaitForTreasuryAndCanBeDisabled() {
+        Params poor = params("fiscal.treasuryInitial=0", "fiscal.childAllowancePerDay=0", "fiscal.taxRate=0",
+                "fiscal.treasuryReserve=1000000");
+        Simulation noMoney = new Simulation(poor, 1);
+        noMoney.runDays(60);
+        assertEquals(0, noMoney.civicBuilt, "no civic works while the treasury cannot keep its reserve");
+        assertEquals(0, noMoney.lampsBuilt + noMoney.treesPlanted, "no amenities while the treasury cannot keep its reserve");
+        Simulation off = new Simulation(params("town.civicEnabled=false", "town.improvementEnabled=false"), 1);
+        off.runDays(60);
+        assertEquals(0, off.civicBuilt);
+        assertEquals(0, off.lampsBuilt + off.treesPlanted);
+        assertEquals(2, countType(off, Building.Type.SHOP), "the town stays at its two founding shops");
+    }
+
+    @Test
+    void lampsAndTreesCalmResidentsAndRaiseTrust() {
+        Params p = params("town.civicEnabled=false", "town.improvementEnabled=false",
+                "utility.strollDesire=-1000");
+        Simulation sim = new Simulation(p, 3);
+        Household home = null, farHome = null;
+        for (Household h : sim.households) {
+            if (h.homeBuilding < 0) continue;
+            if (home == null) home = h;
+        }
+        assertNotNull(home);
+        Building hb = sim.buildings.get(home.homeBuilding);
+        // sapling next door is not greenery yet
+        Building sapling = new Building(sim.buildings.size(), Building.Type.TREE, hb.x + 1, hb.y + 1);
+        sapling.growth = 0.1;
+        sim.buildings.add(sapling);
+        assertEquals(0.0, sim.homeShare(false), 1e-9, "a sapling is not a shady tree yet");
+        // find a family whose house is far from this one
+        for (Household h : sim.households) {
+            if (h.homeBuilding < 0 || h.id == home.id) continue;
+            Building b = sim.buildings.get(h.homeBuilding);
+            if (Math.hypot(b.x - hb.x, b.y - hb.y) > 12) { farHome = h; break; }
+        }
+        assertNotNull(farHome);
+        // nothing happens without amenities
+        for (int id : home.members) { Agent a = sim.agents.get(id); a.grievance = 50; a.trust = 50; }
+        sim.applyTownComfort();
+        for (int id : home.members) assertEquals(50.0, sim.agents.get(id).trust, 1e-9);
+        // a street lamp and a grown tree next door
+        sim.buildings.add(new Building(sim.buildings.size(), Building.Type.LAMP, hb.x + 2, hb.y));
+        Building tree = new Building(sim.buildings.size(), Building.Type.TREE, hb.x, hb.y + 2);
+        tree.growth = 1.0;
+        sim.buildings.add(tree);
+        assertTrue(sim.homeShare(true) > 0, "lamps cover homes");
+        assertTrue(sim.homeShare(false) > 0, "grown trees cover homes");
+        for (int id : farHome.members) { Agent a = sim.agents.get(id); a.grievance = 40; a.trust = 40; a.sick = true; }
+        sim.applyTownComfort();
+        // a lit and green home is fully comfortable: the relief and trust gain are the full comfort rates
+        double dG = p.town.comfortGrievanceReliefPerDay;
+        double dT = p.town.comfortTrustPerDay;
+        assertEquals(dG, p.town.lampGrievanceReliefPerDay() + p.town.treeGrievanceReliefPerDay(), 1e-12);
+        assertEquals(dT, p.town.lampTrustPerDay() + p.town.treeTrustPerDay(), 1e-12);
+        for (int id : home.members) {
+            Agent a = sim.agents.get(id);
+            assertEquals(50 - dG, a.grievance, 1e-9, "a lit and green home eases grievance");
+            assertEquals(50 + dT, a.trust, 1e-9, "a lit and green home raises trust");
+        }
+        for (int id : farHome.members) {
+            Agent a = sim.agents.get(id);
+            assertEquals(40.0, a.grievance, 1e-9, "a family far from any amenity is not affected");
+            assertEquals(40.0, a.trust, 1e-9);
+        }
+    }
+
+    @Test
+    void residentsStrollToTheSquareAndTrees() {
+        Simulation sim = new Simulation(new Params(), 1);
+        while (sim.tickOfDay() < 12 * 6 && sim.tick < sim.ticksPerDay) sim.step();
+        assertTrue(sim.strolls > 0, "people go for strolls during the day: " + sim.strolls);
+        int roaming = 0, outside = 0;
+        for (Agent a : sim.agents) {
+            if (!a.alive || a.task.type != TaskType.STROLL) continue;
+            roaming++;
+            Household hh = sim.households.get(a.householdId);
+            if (hh.homeBuilding < 0) { outside++; continue; }
+            Building home = sim.buildings.get(hh.homeBuilding);
+            if (a.task.phase == Task.MOVING || Math.hypot(a.x - home.centerX(), a.y - home.centerY()) > 1.2) outside++;
+        }
+        assertTrue(roaming > 0, "some residents are out strolling at midday: " + roaming);
+        assertTrue(outside > 0, "strollers walk away from home");
+        Simulation calm = new Simulation(params("utility.strollDesire=-1000"), 1);
+        while (calm.tickOfDay() < 12 * 6 && calm.tick < calm.ticksPerDay) calm.step();
+        assertEquals(0, calm.strolls, "with strolls switched off nobody roams");
+        sim.runDays(3);
+        sim.checkInvariants();
+    }
+
+    @Test
+    void dailyHistoryIsRecordedForResidentsFamiliesAndOrganisations() {
+        Simulation sim = new Simulation(new Params(), 1);
+        sim.runDays(19);
+        while (sim.tick % sim.ticksPerDay != 0) sim.step(); // step to the day boundary: the 20th daily record is written here
+        Agent a = sim.agents.get(0);
+        assertEquals(20, a.histSatiety.size());
+        assertEquals(20, a.histMood.size());
+        assertEquals(a.satiety, a.histSatiety.get(19), 1e-3, "the last history point is today's value");
+        Household hh = sim.households.get(0);
+        assertEquals(20, hh.histMembers.size());
+        assertTrue(hh.histMembers.get(19) >= 0);
+        Org shop = sim.orgs.get(sim.shopIds[0]);
+        assertEquals(20, shop.histStock.size());
+        assertEquals(20, shop.histQueue.size(), "shops record their daily average queue");
+        assertEquals(20, shop.histFilled.size());
+    }
+
+    // ------------------------------------------------------------------
+    // Council orders (the player) and the town's own care
+    // ------------------------------------------------------------------
+
+    @Test
+    void councilOrdersBuildWhatThePlayerChooses() {
+        // the town does not order anything by itself; only the council's queue is built
+        Params p = params("fiscal.treasuryInitial=5000", "town.autoBuild=false",
+                "kinds.school.workHours=8", "kinds.tree.workHours=1");
+        Simulation sim = new Simulation(p, 1);
+        assertFalse(sim.autoBuild, "autoBuild is taken from town.autoBuild");
+        assertTrue(sim.orderBuild(Building.Type.SCHOOL));
+        assertTrue(sim.orderBuild(Building.Type.TREE));
+        assertTrue(sim.orderBuild(Building.Type.TREE));
+        assertFalse(sim.orderBuild(Building.Type.HOUSE), "only public works can be ordered");
+        assertEquals(3, sim.orders.size());
+        assertEquals(p.kinds.school.cost, sim.publicWorkCost(Building.Type.SCHOOL), 1e-9);
+        assertTrue(sim.cancelOrder(Building.Type.TREE), "the latest order of that kind can be cancelled");
+        assertEquals(2, sim.orders.size());
+        sim.runDays(1);
+        assertEquals(p.kinds.school.cost + p.kinds.tree.cost, sim.worksSpent, 1e-9,
+                "both remaining orders are paid from the treasury in queue order");
+        assertEquals(2 + p.construction.initialSites, countType(sim, Building.Type.CONSTRUCTION),
+                "their sites are started the same evening, next to the founders' houses");
+        assertTrue(sim.orders.isEmpty());
+        sim.runDays(30);
+        assertEquals(2, sim.schoolIds.length, "the ordered school is built and open");
+        assertEquals(1, countType(sim, Building.Type.TREE), "the cancelled tree was not planted, the kept one was");
+        assertEquals(0, countType(sim, Building.Type.LAMP), "no lamps: the town does not build by itself");
+        assertEquals(2, countType(sim, Building.Type.SHOP));
+        assertEquals(1, countType(sim, Building.Type.HOSPITAL));
+        sim.checkInvariants();
+    }
+
+    @Test
+    void ordersWaitForTheTreasuryReserve() {
+        Params poor = params("fiscal.treasuryInitial=0", "fiscal.childAllowancePerDay=0", "fiscal.taxRate=0",
+                "fiscal.treasuryReserve=1000000", "town.autoBuild=false");
+        Simulation sim = new Simulation(poor, 1);
+        assertTrue(sim.orderBuild(Building.Type.SCHOOL));
+        sim.runDays(10);
+        assertEquals(0, sim.worksSpent, 1e-9, "an order waits while the treasury cannot keep its reserve");
+        assertEquals(1, sim.orders.size(), "and stays in the queue");
+        assertEquals(0, countType(sim, Building.Type.CONSTRUCTION));
+        // with a healthy treasury and a free brigade the same order is carried out
+        Params rich = params("fiscal.treasuryInitial=5000", "town.autoBuild=false", "kinds.school.workHours=8");
+        Simulation richSim = new Simulation(rich, 1);
+        richSim.orderBuild(Building.Type.SCHOOL);
+        richSim.runDays(20);
+        assertEquals(2, richSim.schoolIds.length, "the council's school is built");
+        assertTrue(richSim.orders.isEmpty());
+        assertEquals(rich.kinds.school.cost, richSim.worksSpent, 1e-9);
+    }
+
+    @Test
+    void councilOrdersCarryOnNextToTheTownsOwnCare() {
+        Simulation sim = new Simulation(new Params(), 1);
+        sim.runDays(60);
+        // the town built its civic buildings and amenities by its own rules
+        assertEquals(3, sim.shopIds.length);
+        assertEquals(2, sim.schoolIds.length);
+        assertEquals(2, sim.hospitalIds.length);
+        int treesBefore = countType(sim, Building.Type.TREE);
+        assertTrue(treesBefore >= 18, "the town planted trees by its own rules: " + treesBefore);
+        double spentBefore = sim.worksSpent;
+        // a council order beyond the town's own norms adds one more object and is paid on top of the town's works
+        assertTrue(sim.orderBuild(Building.Type.TREE));
+        sim.runDays(10);
+        assertEquals(treesBefore + 1, countType(sim, Building.Type.TREE), "the ordered tree adds one more planting");
+        assertEquals(spentBefore + sim.publicWorkCost(Building.Type.TREE), sim.worksSpent, 1e-6, "the order is paid from the treasury");
+        assertTrue(sim.orders.isEmpty());
+        sim.checkInvariants();
+    }
+
+    // ------------------------------------------------------------------
+    // Param loader
+    // ------------------------------------------------------------------
+
+    @Test
+    void overridesAreAppliedAndUnknownKeysRejected() {
+        Params p = params("kinds.farm.wagePerHour=7.5", "sim.ticksPerDay=96", "population.birthsEnabled=false");
+        assertEquals(7.5, p.kinds.farm.wagePerHour);
+        assertEquals(96, p.sim.ticksPerDay);
+        assertFalse(p.population.birthsEnabled);
+
+        // former parameter names (before kinds / market / fiscal) still work as aliases
+        Params legacy = params("economy.wageFarmPerHour=4", "economy.taxRate=0.3", "construction.houseCost=120",
+                "economy.foodPriceStart=9");
+        assertEquals(4.0, legacy.kinds.farm.wagePerHour);
+        assertEquals(0.3, legacy.fiscal.taxRate);
+        assertEquals(120.0, legacy.kinds.house.cost);
+        assertEquals(9.0, legacy.market.foodPriceStart);
+        // parameters that were merged away are rejected loudly, not silently ignored
+        assertThrows(IllegalArgumentException.class, () -> params("town.civicMinTreasury=1234"));
+        assertThrows(IllegalArgumentException.class, () -> params("economy.noSuchField=1"));
+        assertThrows(IllegalArgumentException.class, () -> params("kinds.farm.wagePerHour=abc"));
+        assertThrows(IllegalArgumentException.class, () -> params("nonsense=1"));
+    }
+
+    @Test
+    void dumpAndLoadRoundTrip() throws Exception {
+        Params p = params("social.talkChancePerAgent=0.11", "market.foodPriceStart=9.5");
+        java.nio.file.Path tmp = java.nio.file.Files.createTempFile("uezd-params", ".json");
+        try {
+            ParamLoader.dumpTo(p, tmp);
+            Params loaded = ParamLoader.load(tmp, List.of());
+            assertEquals(0.11, loaded.social.talkChancePerAgent, 0.0);
+            assertEquals(9.5, loaded.market.foodPriceStart, 0.0);
+            assertEquals(p.population.initialHouseholds, loaded.population.initialHouseholds);
+            // a file can be combined with a CLI override
+            Params patched = ParamLoader.load(tmp, List.of("market.foodPriceStart=12"));
+            assertEquals(12.0, patched.market.foodPriceStart, 0.0);
+            assertEquals(0.11, patched.social.talkChancePerAgent, 0.0);
+        } finally {
+            java.nio.file.Files.deleteIfExists(tmp);
+        }
+    }
+
+    @Test
+    void paramsDoNotMutateBetweenRuns() {
+        Params shared = new Params();
+        double before = shared.market.foodPriceStart;
+        Simulation a = new Simulation(shared, 1);
+        a.runDays(30);
+        Simulation b = new Simulation(shared, 2);
+        b.runDays(30);
+        assertEquals(before, shared.market.foodPriceStart);
+        assertEquals(shared.sim.ticksPerDay, 144);
+    }
+
+    @Test
+    void dailySnapshotsAreProducedEveryDay() {
+        Simulation sim = new Simulation(new Params(), 1);
+        sim.runDays(45);
+        List<Integer> days = new ArrayList<>();
+        for (DailySnapshot s : sim.daily) days.add(s.day);
+        assertEquals(45, days.size());
+        assertEquals(1, days.get(0));
+        assertEquals(45, days.get(days.size() - 1));
+    }
+}

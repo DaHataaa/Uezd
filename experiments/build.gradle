@@ -1,0 +1,39 @@
+plugins {
+    id 'application'
+}
+
+dependencies {
+    implementation project(':core')
+}
+
+application {
+    mainClass = 'uezd.experiments.Runner'
+}
+
+tasks.named('run') {
+    // allow passing CLI args:  gradlew :experiments:run --args="--days 720 --seeds 1..3"
+    systemProperty 'file.encoding', 'UTF-8'
+}
+
+// diagnostic probe:  gradlew :experiments:probe -Pargs="7 250"
+tasks.register('probe', JavaExec) {
+    group = 'uezd'
+    classpath = sourceSets.main.runtimeClasspath
+    mainClass = 'uezd.experiments.Probe'
+    if (project.hasProperty('args')) {
+        args = project.property('args').toString().trim().split('\\s+').toList()
+    }
+    jvmArgs '-Dfile.encoding=UTF-8'
+}
+
+// one ordinary day of several residents as a readable diary (see also uezd.experiments.Diary):
+//   gradlew :experiments:diary -Pargs="--seed 1 --day 60 --out runs/diary.txt"
+tasks.register('diary', JavaExec) {
+    group = 'uezd'
+    classpath = sourceSets.main.runtimeClasspath
+    mainClass = 'uezd.experiments.Diary'
+    if (project.hasProperty('args')) {
+        args = project.property('args').toString().trim().split('\\s+').toList()
+    }
+    jvmArgs '-Dfile.encoding=UTF-8'
+}

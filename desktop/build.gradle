@@ -1,0 +1,24 @@
+plugins {
+    id 'application'
+}
+
+ext.gdxVersion = '1.14.2'
+
+dependencies {
+    implementation project(':core')
+    implementation "com.badlogicgames.gdx:gdx:$gdxVersion"
+    implementation "com.badlogicgames.gdx:gdx-backend-lwjgl3:$gdxVersion"
+    runtimeOnly "com.badlogicgames.gdx:gdx-platform:$gdxVersion:natives-desktop"
+    implementation "com.badlogicgames.gdx:gdx-freetype:$gdxVersion"
+    runtimeOnly "com.badlogicgames.gdx:gdx-freetype-platform:$gdxVersion:natives-desktop"
+}
+
+application {
+    mainClass = 'uezd.desktop.DesktopLauncher'
+}
+
+tasks.named('run') {
+    workingDir = rootProject.projectDir
+    // gradlew :desktop:run --args="--seed 1 --fastForward 360"
+    systemProperty 'file.encoding', 'UTF-8'
+}
