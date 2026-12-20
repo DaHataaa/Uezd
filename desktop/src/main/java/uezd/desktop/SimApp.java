@@ -187,7 +187,8 @@ public final class SimApp extends ApplicationAdapter {
     private static final class Metric {
         int icon;
         String labelText, rawValue, hint;
-        String tileLabel;   // short label for a narrow compact-card tile (falls back to labelText)
+        String tileLabel;   // short label for a narrow compact-card tile, centred (falls back to labelText)
+        String tileCaption; // short caption for a card tile under the value (falls back to labelText)
         String label, value;
         float x, labelX, y, labelEnd, valueStart, rightX;
         boolean leader;
@@ -291,7 +292,7 @@ public final class SimApp extends ApplicationAdapter {
     private final java.util.ArrayDeque<NavEntry> navBack = new java.util.ArrayDeque<>();
     private final java.util.ArrayDeque<NavEntry> navFwd = new java.util.ArrayDeque<>();
     private float navBackX, navFwdX, navBtnY;
-    private static final float NAV_BTN_H = 24f, NAV_BTN_W = 24f;
+    private static final float NAV_BTN_H = 28f, NAV_BTN_W = 28f;
     private boolean navHoverBack = false, navHoverFwd = false;
     private static final int NAV_HISTORY_LIMIT = 32;
     private String demoNav = null;
@@ -346,7 +347,11 @@ public final class SimApp extends ApplicationAdapter {
     private static final float LEGEND_W = 330, LEGEND_H = 320;
     private static final float LEGEND_PILL_W = 196, UPRAVA_PILL_W = 150, PILL_H = 46f, CONTROLS_Y = 14f;
     private static final float SHEET_GAP = 10f;                              // gap between a bottom pill and its sheet
-    private static final float CARD_W = 500, CARD_COMPACT_H = 160f, CARD_H = 440f, CARD_TOP_GAP = 16f;
+    private static final float CARD_W = 500, CARD_COMPACT_H = 160f, CARD_H = 440f, CARD_MIN_H = 196f, CARD_TOP_GAP = 16f;
+    // the expanded card hugs its content: current animated height and the height the open tab needs
+    private float cardHNow = CARD_H, cardHTarget = CARD_H;
+    private float infoContentBottom = 0f;       // lowest text baseline used by the current card tab
+    private boolean chartRestoreCard = false;   // a chart opened from the expanded card folds it; closing restores it
     private static final float CHART_W = 500, CHART_GAP = 16f;               // the chart wing beside the summary (room for the rail's handle)
     private static final float RIGHT_RAIL = 104f;                            // strip kept free for the vertical speed rail
     private static final float BTN = 34f;          // small round buttons (card history arrows)
@@ -729,8 +734,10 @@ public final class SimApp extends ApplicationAdapter {
         if (Gdx.input.isKeyJustPressed(Input.Keys.TAB)) {
             // TAB always works on what is open: the card first, otherwise the summary (expanding it if collapsed)
             if (infoCardVisible()) {
-                if (!cardExpanded) { cardExpanded = true; pinnedInfoLabel = null; pinnedCompactLabel = null; }
-                else { infoTab = (infoTab + 1) % Math.max(1, infoTabCount); pinnedInfoLabel = null; pinnedCompactLabel = null; }
+                if (!cardExpanded) {
+                    if (chartFlyOpen && chartOrigin == 2) closeChart();   // expanding the card folds its chart away
+                    cardExpanded = true; pinnedInfoLabel = null; pinnedCompactLabel = null;
+                } else { infoTab = (infoTab + 1) % Math.max(1, infoTabCount); pinnedInfoLabel = null; pinnedCompactLabel = null; }
             } else if (!summaryExpanded) {
                 summaryExpanded = true;
             } else {
@@ -801,20 +808,25 @@ public final class SimApp extends ApplicationAdapter {
         clampCamera();
     }
 
+    /** Generous hit zone of a grab handle: 6 px of slop on every side so the pills are easy to grab. */
+    private boolean overHandle(float mx, float my, float hx, float hy, float hw, float hh) {
+        return inRect(mx, my, hx - 6f, hy - 6f, hw + 12f, hh + 12f);
+    }
+
     /** Tabs, panel buttons and HUD panels capture clicks, so the map behind a card is never selected by accident. */
     private boolean handleHudClick(float mx, float myUp) {
         boolean sheetC = cardSheetVisible();
         // ---- chart wing: its grab handle closes it, the wing itself blocks the map underneath
         if (chartFlyVisible() && chartOrigin != 0) {
             boolean cardSrc = chartOrigin == 2;
-            if (cardSrc ? inRect(mx, myUp, flyCollapseX, flyCollapseY, HANDLE_LONG, HANDLE_SHORT)
-                    : inRect(mx, myUp, flyCollapseX, flyCollapseY, HANDLE_SHORT, HANDLE_LONG)) { closeChart(); return true; }
-            if (inRect(mx, myUp, chartXNow(), chartYNow(), CHART_W, sumHNow())) return true;
+            if (cardSrc ? overHandle(mx, myUp, flyCollapseX, flyCollapseY, HANDLE_LONG, HANDLE_SHORT)
+                    : overHandle(mx, myUp, flyCollapseX, flyCollapseY, HANDLE_SHORT, HANDLE_LONG)) { closeChart(); return true; }
+            if (inRect(mx, myUp, chartXNow(), chartYNow(), CHART_W, chartHNow())) return true;
         }
         // ---- uprava (the council, bottom-left): the pill toggles the control deck; inside it the controls act
         boolean overUpravaPill = inRect(mx, myUp, upravaPillX(), upravaPillY(), UPRAVA_PILL_W, PILL_H);
         if (upravaSheetVisible()) {
-            if (inRect(mx, myUp, upravaCollapseX, upravaCollapseY, HANDLE_LONG, HANDLE_SHORT)) { upravaExpanded = false; return true; }
+            if (overHandle(mx, myUp, upravaCollapseX, upravaCollapseY, HANDLE_LONG, HANDLE_SHORT)) { upravaExpanded = false; return true; }
             if (inRect(mx, myUp, upravaToggleX, upravaToggleY, UPRAVA_TOGGLE_W, UPRAVA_TOGGLE_H)) { sim.autoBuild = !sim.autoBuild; return true; }
             for (int i = 0; i < UPRAVA_KINDS.length; i++) {
                 if (inRect(mx, myUp, upravaOptX[i], upravaOptY[i], UPRAVA_OPT_W, UPRAVA_OPT_H)) { sim.orderBuild(UPRAVA_KINDS[i]); return true; }
@@ -827,8 +839,9 @@ public final class SimApp extends ApplicationAdapter {
         if (overUpravaPill) { upravaExpanded = !upravaExpanded; return true; }
         // ---- selected resident / building: handle (expand / collapse), history arrows, tabs, rows / tiles
         if (cardShown()) {
-            if (inRect(mx, myUp, cardHandleX, cardHandleY, HANDLE_LONG, HANDLE_SHORT)) {
-                cardExpanded = !cardExpanded;
+            if (overHandle(mx, myUp, cardHandleX, cardHandleY, HANDLE_LONG, HANDLE_SHORT)) {
+                if (chartFlyOpen && chartOrigin == 2) { closeChart(); cardExpanded = true; }   // expand card, fold chart
+                else cardExpanded = !cardExpanded;
                 pinnedInfoLabel = null; pinnedCompactLabel = null;
                 return true;
             }
@@ -888,7 +901,7 @@ public final class SimApp extends ApplicationAdapter {
         }
         // ---- summary: the sheet (handle, view toggle, tabs, figures) or the collapsed rail
         if (summarySheetVisible()) {
-            if (inRect(mx, myUp, sumHandleX, sumHandleY, HANDLE_SHORT, HANDLE_LONG)) {
+            if (overHandle(mx, myUp, sumHandleX, sumHandleY, HANDLE_SHORT, HANDLE_LONG)) {
                 summaryExpanded = false;
                 pinnedSummaryLabel = null;
                 if (chartOrigin == 1) closeChart();
@@ -919,7 +932,7 @@ public final class SimApp extends ApplicationAdapter {
                 }
             }
         } else {
-            if (inRect(mx, myUp, railHandleX, railHandleY, HANDLE_SHORT, HANDLE_LONG)) {
+            if (overHandle(mx, myUp, railHandleX, railHandleY, HANDLE_SHORT, HANDLE_LONG)) {
                 summaryExpanded = true;      // the rail expands only by its handle
                 return true;
             }
@@ -935,7 +948,7 @@ public final class SimApp extends ApplicationAdapter {
             }
         }
         // ---- legend (bottom-right): the pill toggles the sheet rising above it, the sheet's top-edge handle lowers it
-        if (legendSheetVisible() && inRect(mx, myUp, legendHandleX, legendHandleY, HANDLE_LONG, HANDLE_SHORT)) {
+        if (legendSheetVisible() && overHandle(mx, myUp, legendHandleX, legendHandleY, HANDLE_LONG, HANDLE_SHORT)) {
             legendExpanded = false;
             return true;
         }
@@ -949,11 +962,11 @@ public final class SimApp extends ApplicationAdapter {
                 ? inRect(mx, myUp, sumX(), sumY(), PANEL_W, PANEL_H)
                 : inRect(mx, myUp, railXNow(), railY(), RAIL_W, RAIL_H);
         if (overSummary) return true;
-        if (chartFlyVisible() && chartOrigin != 0 && inRect(mx, myUp, chartXNow(), chartYNow(), CHART_W, sumHNow())) return true;
+        if (chartFlyVisible() && chartOrigin != 0 && inRect(mx, myUp, chartXNow(), chartYNow(), CHART_W, chartHNow())) return true;
         if (upravaSheetVisible() && inRect(mx, myUp, upravaXNow(), upravaY(), UPRAVA_W, UPRAVA_H)) return true;
         if (legendSheetVisible() && inRect(mx, myUp, legendXNow(), legendSheetYNow(), LEGEND_W, LEGEND_H)) return true;
         if (cardShown()) {
-            if (sheetC) return inRect(mx, myUp, cardXNow(), expandedCardY(), CARD_W, CARD_H);
+            if (sheetC) return inRect(mx, myUp, cardXNow(), expandedCardY(), CARD_W, cardHNow);
             return inRect(mx, myUp, compactXNow(), compactCardY(), CARD_W, CARD_COMPACT_H);
         }
         return false;
@@ -984,6 +997,7 @@ public final class SimApp extends ApplicationAdapter {
     /** Left click on the map: a resident first (if close enough), then the building under the cursor. */
     private void selectAt(int inputX, int inputYDown) {
         if (chartFlyOpen) closeChart(); // a click on the map closes the chart wing; the card (if any) comes back
+        chartRestoreCard = false;       // ... but a new selection always opens its card compact, as usual
         w = Gdx.graphics.getWidth();
         h = Gdx.graphics.getHeight();
         cellPx = Math.max(3, Math.min(w, h) / sim.mapSize);
@@ -2449,11 +2463,18 @@ public final class SimApp extends ApplicationAdapter {
         Gdx.gl.glDisable(GL20.GL_SCISSOR_TEST);
     }
 
-    /** The rectangle the chart wing currently occupies (used to keep its line and text inside the moving wing). */
+    /** The visible rectangle of the chart wing (keeps its shapes, line and text inside the moving / unfolding wing). */
     private void scissorWing() {
-        float xa = chartXNow(), ya = chartYNow(), xb = xa + CHART_W + 4f, yb = ya + sumHNow() + 4f;
-        if (chartOrigin == 1) xa = Math.max(xa, sumRightNow());   // hides behind the summary while sliding out
-        scissorOn(xa, ya, xb - xa, yb - ya);
+        if (chartOrigin == 2) {
+            // unfolds downward from under the compact card: from the top edge down to the reveal line; the clip
+            // reaches a little below the line so the handle riding the moving bottom edge stays visible
+            float top = chartTop2() + 2f, rev = chartRevealY() - 32f;
+            scissorOn(chartXNow() - 4f, rev, CHART_W + 8f, top - rev);
+        } else {
+            // slides out to the right from behind the summary: the part still behind the summary is clipped away
+            float xa = Math.max(chartXNow(), sumRightNow()), ya = chartYNow(), xb = chartXNow() + CHART_W + 4f, yb = ya + chartHNow() + 4f;
+            scissorOn(xa, ya, xb - xa, yb - ya);
+        }
     }
 
     /**
@@ -2464,13 +2485,17 @@ public final class SimApp extends ApplicationAdapter {
         float r = Math.min(hw, hh) * 0.5f;
         float[] chevron;
         if (hover) {
+            // hover / active: solid accent pill with a white chevron
             shapes.setColor(PRIMARY[0], PRIMARY[1], PRIMARY[2], 1f);
-            roundRect(hx - 1.2f, hy - 1.2f, hw + 2.4f, hh + 2.4f, r + 1.2f);
+            roundRect(hx - 2.2f, hy - 2.2f, hw + 4.4f, hh + 4.4f, r + 2.2f);
+            float[] hovFill = mix(PRIMARY, 0.86f, ON_PRIMARY);
+            shapes.setColor(hovFill[0], hovFill[1], hovFill[2], 1f);
+            roundRect(hx, hy, hw, hh, r);
             chevron = ON_PRIMARY;
         } else {
-            float[] ring = mix(PRIMARY, 0.55f, SURFACE);
-            shapes.setColor(ring[0], ring[1], ring[2], 1f);
-            roundRect(hx - 1.2f, hy - 1.2f, hw + 2.4f, hh + 2.4f, r + 1.2f);
+            // resting: white pill with a bold 2.2 px accent outline and a thick accent chevron
+            shapes.setColor(PRIMARY[0], PRIMARY[1], PRIMARY[2], 1f);
+            roundRect(hx - 2.2f, hy - 2.2f, hw + 4.4f, hh + 4.4f, r + 2.2f);
             shapes.setColor(SURFACE[0], SURFACE[1], SURFACE[2], 1f);
             roundRect(hx, hy, hw, hh, r);
             chevron = PRIMARY;
@@ -2478,13 +2503,13 @@ public final class SimApp extends ApplicationAdapter {
         float cx = hx + hw * 0.5f, cy = hy + hh * 0.5f;
         float dx = dir == 2 ? -1f : (dir == 3 ? 1f : 0f);
         float dy = dir == 0 ? 1f : (dir == 1 ? -1f : 0f);
-        float reach = Math.min(hw, hh) >= 60f ? 8.4f : 5.8f;   // longer handles get a slightly larger chevron
+        float reach = Math.min(hw, hh) >= 60f ? 9.2f : 6.4f;   // longer handles get a slightly larger chevron
         float tipX = cx + dx * (reach * 0.62f), tipY = cy + dy * (reach * 0.62f);
         float baseX = cx - dx * (reach * 0.24f), baseY = cy - dy * (reach * 0.24f);
         float wing = reach * 0.68f;
         shapes.setColor(chevron[0], chevron[1], chevron[2], 1f);
-        shapes.rectLine(baseX - dy * wing, baseY + dx * wing, tipX, tipY, 2.8f);
-        shapes.rectLine(baseX + dy * wing, baseY - dx * wing, tipX, tipY, 2.8f);
+        shapes.rectLine(baseX - dy * wing, baseY + dx * wing, tipX, tipY, 3.3f);
+        shapes.rectLine(baseX + dy * wing, baseY - dx * wing, tipX, tipY, 3.3f);
     }
 
     /** A flat resident-colour dot (no white rim, the palette is deep enough to read on any surface). */
@@ -2526,8 +2551,15 @@ public final class SimApp extends ApplicationAdapter {
     private void updateUiAnim(float dt) {
         summaryAnim = approach(summaryAnim, summaryExpanded ? 1f : 0f, dt / 0.24f);
         cardAnim = approach(cardAnim, cardExpanded ? 1f : 0f, dt / 0.24f);
+        if (cardSheetVisible()) cardHNow += (cardHTarget - cardHNow) * Math.min(1f, dt * 15f);   // tab switch: height glides
         legendAnim = approach(legendAnim, legendExpanded ? 1f : 0f, dt / 0.22f);
-        chartFlyAnim = approach(chartFlyAnim, chartFlyOpen ? 1f : 0f, dt / 0.24f);
+        // a card-owned chart waits until the expanded card has folded back to compact, then unfolds below it
+        boolean chartHeld = chartFlyOpen && chartOrigin == 2 && cardAnim > 0.05f;
+        chartFlyAnim = approach(chartFlyAnim, chartFlyOpen && !chartHeld ? 1f : 0f, dt / 0.24f);
+        if (!chartFlyOpen && chartRestoreCard && chartOrigin == 2 && chartFlyAnim <= 0.0001f && cardAnim <= 0.02f) {
+            chartRestoreCard = false;
+            cardExpanded = true;      // the expanded card returns after its chart has folded back into it
+        }
         upravaAnim = approach(upravaAnim, upravaExpanded ? 1f : 0f, dt / 0.22f);
     }
 
@@ -2558,15 +2590,15 @@ public final class SimApp extends ApplicationAdapter {
     /** Resting top edge of the card column, right under the top bar. */
     private float cardRestTop() { return h - TOPBAR_H - CARD_TOP_GAP; }
     /**
-     * Bottom edge of the expanded sheet. At rest it sits under the top bar; while opening it starts completely above
-     * the screen (bottom edge at rest + CARD_H + 90) and drops straight down over the compact card, so the sheet is
-     * never seen flying up from the bottom of the window.
+     * Bottom edge of the expanded sheet (its height is cardHNow: it fits the content of the open tab, between
+     * CARD_MIN_H and CARD_H). At rest it sits under the top bar; while opening it starts completely above the
+     * screen and drops straight down over the compact card.
      */
     private float expandedCardY() {
-        return cardRestTop() - CARD_H + (1f - slideEase(cardAnim)) * (CARD_H + 90f);
+        return cardRestTop() - cardHNow + (1f - slideEase(cardAnim)) * (cardHNow + 90f);
     }
     /** Top edge of the expanded sheet while it slides; every line of the sheet content is laid out from here. */
-    private float sheetTop() { return expandedCardY() + CARD_H; }
+    private float sheetTop() { return expandedCardY() + cardHNow; }
     /** The compact card always rests under the top bar, even while the full sheet drops over / rises off it. */
     private float compactCardY() { return cardRestTop() - CARD_COMPACT_H; }
     private float compactCardTop() { return cardRestTop(); }
@@ -2575,17 +2607,30 @@ public final class SimApp extends ApplicationAdapter {
     private float compactXNow() { return cardBaseX(); }
     private float cardYNow() { return cardSheetVisible() ? expandedCardY() : compactCardY(); }
 
-    // --- chart wing right of the summary: same height as the summary, follows its width
+    // --- chart wing. Origin 1 (a figure of the summary): sits right beside the summary, same height as the summary,
+    //     slides out from behind it. Origin 2 (a figure of the top card): hangs in the card's own column right
+    //     below the compact card and UNFOLDS DOWNWARD from under it.
     private float chartBaseX() { return sumRightNow() + CHART_GAP; }
     private float chartY() { return (h - sumHNow()) * 0.5f; }
-    /** Slides out to the right from behind the summary, or drops down from above the top edge when opened from a card. */
+    /** Top edge of the card-owned chart: right under the compact card (below the card's hanging handle). */
+    private float chartTop2() { return compactCardY() - HANDLE_SHORT - 8f; }
+    /** Height of the wing in the current form: the summary's visual height, capped so the card chart fits the window. */
+    private float chartHNow() {
+        if (chartOrigin == 2) return Math.max(220f, Math.min(sumHNow(), chartTop2() - 44f));
+        return sumHNow();
+    }
     private float chartXNow() {
-        if (chartOrigin == 2) return chartBaseX();
+        if (chartOrigin == 2) return cardBaseX();
         return chartBaseX() - (1f - slideEase(chartFlyAnim)) * 110f;
     }
     private float chartYNow() {
-        if (chartOrigin == 2) return chartY() + (1f - slideEase(chartFlyAnim)) * (h - chartY() + 24f);
+        if (chartOrigin == 2) return chartTop2() - chartHNow();
         return chartY();
+    }
+    /** Bottom edge of the card-owned chart while it unfolds: travels from the card down to the resting bottom. */
+    private float chartRevealY() {
+        if (chartOrigin != 2) return chartYNow();
+        return chartTop2() - slideEase(chartFlyAnim) * chartHNow();
     }
 
     // --- bottom corners: pills at the bottom edge, their sheets rise from the bottom edge above the pills
@@ -2917,9 +2962,16 @@ public final class SimApp extends ApplicationAdapter {
     }
 
     private void drawHudBack() {
-        // ---- the chart wing is the lowest HUD layer: it slides out from BEHIND the summary/card and from under
-        //      the top app bar, so it is painted first and every other panel paints over it
-        drawChartFlyShapes();
+        // ---- the chart wing is the lowest HUD layer: it slides out from BEHIND the summary and from under
+        //      the top app bar, so it is painted first and every other panel paints over it. The card-owned chart
+        //      unfolds downward from under the compact card, so it is clipped to its revealed part.
+        if (chartFlyVisible() && chartOrigin == 2) {
+            scissorWing();
+            drawChartFlyShapes();
+            scissorOff();
+        } else {
+            drawChartFlyShapes();
+        }
 
         // ---- summary: the rail is a persistent base layer; the full sheet slides in over it from the left edge
         //      (the rail only disappears once the sheet completely covers it, so nothing blinks out during the motion)
@@ -3061,7 +3113,7 @@ public final class SimApp extends ApplicationAdapter {
             }
             if (sheetC) {
                 float cx0 = cardXNow(), cy0 = expandedCardY();
-                card(cx0, cy0, CARD_W, CARD_H);
+                card(cx0, cy0, CARD_W, cardHNow);
                 drawNavButtonShapes(navBackX, navBtnY, false, !navBack.isEmpty(), navHoverBack);
                 drawNavButtonShapes(navFwdX, navBtnY, true, !navFwd.isEmpty(), navHoverFwd);
                 drawLegendDot(dotX, navBtnY + NAV_BTN_H * 0.5f, col);
@@ -3151,22 +3203,29 @@ public final class SimApp extends ApplicationAdapter {
     /** Round back / forward button in the card header: teal when usable, dimmed when history is empty. */
     private void drawNavButtonShapes(float bx, float by, boolean forward, boolean enabled, boolean hover) {
         float cx = bx + NAV_BTN_W * 0.5f, cy = by + NAV_BTN_H * 0.5f;
+        float[] arrow;
         if (enabled) {
-            if (hover) shapes.setColor(PRIMARY[0], PRIMARY[1], PRIMARY[2], 0.80f);
-            else shapes.setColor(SECONDARY_CONTAINER[0], SECONDARY_CONTAINER[1], SECONDARY_CONTAINER[2], 1f);
-            shapes.circle(cx, cy, hover ? 12.6f : 12f, 22);
-            if (hover) shapes.setColor(SURFACE_HIGH[0], SURFACE_HIGH[1], SURFACE_HIGH[2], 1f);
-            if (hover) shapes.circle(cx, cy, 11.0f, 22);
+            if (hover) {
+                // hover: bold accent ring around a white button
+                shapes.setColor(PRIMARY[0], PRIMARY[1], PRIMARY[2], 1f);
+                shapes.circle(cx, cy, 14.6f, 26);
+                shapes.setColor(SURFACE[0], SURFACE[1], SURFACE[2], 1f);
+                shapes.circle(cx, cy, 12.3f, 26);
+            } else {
+                shapes.setColor(SECONDARY_CONTAINER[0], SECONDARY_CONTAINER[1], SECONDARY_CONTAINER[2], 1f);
+                shapes.circle(cx, cy, 13.6f, 26);
+            }
+            arrow = PRIMARY;
         } else {
-            shapes.setColor(SURFACE_HIGH[0], SURFACE_HIGH[1], SURFACE_HIGH[2], 0.55f);
-            shapes.circle(cx, cy, 12f, 22);
+            shapes.setColor(SURFACE_HIGH[0], SURFACE_HIGH[1], SURFACE_HIGH[2], 1f);
+            shapes.circle(cx, cy, 13.6f, 26);
+            arrow = mix(INK_SOFT, 0.42f, SURFACE_HIGH);
         }
         float dir = forward ? 1f : -1f;
-        float alpha = enabled ? 1f : 0.55f;
-        shapes.setColor(PRIMARY[0], PRIMARY[1], PRIMARY[2], alpha);
-        shapes.rectLine(cx - dir * 5.4f, cy, cx + dir * 5.4f, cy, 2.2f);
-        shapes.rectLine(cx + dir * 5.4f, cy, cx + dir * 1.5f, cy + 4.5f, 2.2f);
-        shapes.rectLine(cx + dir * 5.4f, cy, cx + dir * 1.5f, cy - 4.5f, 2.2f);
+        shapes.setColor(arrow[0], arrow[1], arrow[2], 1f);
+        shapes.rectLine(cx - dir * 6.2f, cy, cx + dir * 6.2f, cy, 2.6f);
+        shapes.rectLine(cx + dir * 6.2f, cy, cx + dir * 1.8f, cy + 5.2f, 2.6f);
+        shapes.rectLine(cx + dir * 6.2f, cy, cx + dir * 1.8f, cy - 5.2f, 2.6f);
     }
 
     /** Small 13x13 map key icons for the legend card (same order as MAP_LEGEND_LABELS). */
@@ -3396,7 +3455,7 @@ public final class SimApp extends ApplicationAdapter {
                 else if (it.fontKind == 1) { fontBold.setColor(INK[0], INK[1], INK[2], 1f); fontBold.draw(batch, it.value, it.valueX, it.valueY); }
                 else { fontSmall.setColor(INK[0], INK[1], INK[2], 1f); fontSmall.draw(batch, it.value, it.valueX, it.valueY); }
                 fontSmall.setColor(INK_SOFT[0], INK_SOFT[1], INK_SOFT[2], 0.95f);
-                fontSmall.draw(batch, fit(fontSmall, it.label, it.w - 28f), it.labelX, it.labelY);
+                fontSmall.draw(batch, fit(fontSmall, it.label, it.w - 40f), it.labelX, it.labelY);
             }
             if (summarySheetVisible()) scissorBase();
         }
@@ -3512,7 +3571,7 @@ public final class SimApp extends ApplicationAdapter {
                 if (residentSelected()) {
                     drawMetrics(infoMetrics, !detailMode);
                 } else {
-                    float y0 = expandedCardY() + CARD_H - 96f, step = 24f, maxW = listRight - listX;
+                    float y0 = sheetTop() - 96f, step = 24f, maxW = listRight - listX;
                     if (infoTab == 0 && !amenitySelected()) drawPeopleList(listX, listRight, y0, step, maxW);
                     else drawMetrics(infoMetrics, !detailMode);
                 }
@@ -3725,7 +3784,7 @@ public final class SimApp extends ApplicationAdapter {
             case "Рост" -> "насколько выросло дерево, %";
             case "Домов рядом" -> "сколько домов стоит в радиусе действия дерева (" + f1(params.town.treeRadius) + " кл.)";
             case "Посажено" -> "день, когда дерево посадили";
-            case "Станет взрослым" -> "когда саженец начнёт давать тень (рост " + pct(params.town.treeMatureGrowth * 100) + ")";
+            case "Станет взрослым" -> "когда дерево дорастёт до взрослого (рост 95%)";
             case "Что строят" -> "какое здание появится, когда бригада закончит";
             case "Заказ" -> "для кого или чего строится объект";
             default -> "";
@@ -3767,7 +3826,9 @@ public final class SimApp extends ApplicationAdapter {
         }
         if (chartOrigin == 1 && (chartFlyLabel == null || !seriesDefs.containsKey(chartFlyLabel))) closeChart();
         prepareFlyChart();
-        if (infoCardVisible() && !chartFlyVisible()) {
+        // the card stays on screen under its own chart (origin 2, unfolding below it); only the summary's chart
+        // (origin 1, beside the summary) covers the card's column and makes it step aside
+        if (infoCardVisible() && !(chartFlyVisible() && chartOrigin == 1)) {
             infoHasCaption = true;
             // compact card is laid out for as long as it is visible (it stays underneath while the full sheet slides)
             if (cardAnim < 0.999f) {
@@ -3807,6 +3868,20 @@ public final class SimApp extends ApplicationAdapter {
                     Org org = b.orgId >= 0 && b.orgId < sim.orgs.size() ? sim.orgs.get(b.orgId) : null;
                     buildPeopleRows(b, org);
                 }
+                // dynamic height: the sheet hugs the content of the open tab (never a fixed tall empty box)
+                float need;
+                if (peopleList) {
+                    boolean empty = infoPeopleHits.isEmpty() && infoListEmpty != null;
+                    int lines = empty ? 1 : infoPeopleHits.size() + (infoListNote != null ? 1 : 0) + (infoListFoot != null ? 1 : 0);
+                    need = 96f + (lines - 1) * 24f + 62f;
+                } else if (!infoMetrics.isEmpty()) {
+                    if (!detailMode) need = (cardRestTop() - infoContentBottom) + 62f;
+                    else need = 96f + (infoMetrics.size() - 1) * 24f + 62f;
+                } else {
+                    need = 260f;
+                }
+                cardHTarget = Math.max(CARD_MIN_H, Math.min(CARD_H, need));
+                if (cardAnim < 0.02f) cardHNow = cardHTarget;   // opening from rest: start already at the right height
             }
         }
         // demo helper: open the chart of the K-th metric of the selected card (after the card layout is built)
@@ -3828,7 +3903,7 @@ public final class SimApp extends ApplicationAdapter {
         infoListFoot = null;
         infoListEmpty = null;
         infoFocusInList = false;
-        float y0 = expandedCardY() + CARD_H - 96f;
+        float y0 = sheetTop() - 96f;
         final int maxRows = 13;
         java.util.ArrayList<Integer> ids = new java.util.ArrayList<>();
         java.util.ArrayList<String> lefts = new java.util.ArrayList<>(), details = new java.util.ArrayList<>();
@@ -4004,32 +4079,54 @@ public final class SimApp extends ApplicationAdapter {
         };
     }
 
+    /** Card tiles: same shape as the summary tiles — icon in a tonal disc, big value and a small caption under it. */
+    private static final float CARD_TILE_H = 52f, CARD_TILE_GAP = 8f;
+
+    /** Captions of narrow 3-column card tiles: a few long metric names get an unambiguous short caption. */
+    private static String tileCaptionFor(String label) {
+        return switch (label) {
+            case "Денег у семьи" -> "Деньги";
+            case "Еды у семьи" -> "Еда";
+            case "Детей в семье" -> "Детей";
+            case "Событий в памяти" -> "Событий";
+            case "Ждёт цену хлеба" -> "Ждёт цену";
+            case "Общительность" -> "Общение";
+            default -> label;
+        };
+    }
+
     private void layoutInfoCompact() {
-        float cx0 = cardXNow(), cy0 = expandedCardY(), top = cy0 + CARD_H - 90f, left = cx0 + 16f, innerW = CARD_W - 32f;
+        float cx0 = cardXNow(), top = sheetTop() - 90f, left = cx0 + 16f, innerW = CARD_W - 32f;
         if (infoResident) {
-            int tileCount = layoutTiles(infoMetrics, infoHits, left, top, innerW, 3, 40f, 5f, true);
+            int tileCount = layoutTiles(infoMetrics, infoHits, left, top, innerW, 3, true);
             int rows = (tileCount + 2) / 3;
-            float y = rows == 0 ? top - 8f : top - rows * 40f - (rows - 1) * 5f - 22f;
-            float iconX = cx0 + 26f, labelX = cx0 + 42f, rightX = cx0 + CARD_W - 20f, maxW = rightX - labelX;
+            float bottom = top - rows * (CARD_TILE_H + CARD_TILE_GAP) + CARD_TILE_GAP;
+            float y = rows == 0 ? top - 8f : bottom - 18f;
+            float iconX = cx0 + 26f, labelX = cx0 + 42f, rightX = cx0 + CARD_W - 24f, maxW = rightX - labelX;
             for (int i = 0; i < infoMetrics.size(); i++) {
                 Metric m = infoMetrics.get(i);
                 if (m.compactTile) continue;
                 layoutRow(m, iconX, labelX, rightX, y, maxW);
                 infoHits.add(new Hit(m, cx0 + 10f, y - 19f, CARD_W - 20f, 24f));
+                bottom = y;
                 y -= 24f;
             }
+            infoContentBottom = bottom;
         } else {
-            layoutTiles(infoMetrics, infoHits, left, top, innerW, 2, 42f, 5f, false);
+            int tileCount = layoutTiles(infoMetrics, infoHits, left, top, innerW, 2, false);
+            int rows = (tileCount + 1) / 2;
+            infoContentBottom = top - rows * (CARD_TILE_H + CARD_TILE_GAP) + CARD_TILE_GAP;
         }
     }
 
     /**
-     * Places metrics as compact tiles (big icon + big value). When {@code residentTiles} is true only labels from
-     * {@link #isTileLabel} become tiles; otherwise every metric becomes a tile. Returns the number of tiles placed.
+     * Places metrics as labelled tiles (tonal icon disc + big value + caption under it). When {@code residentTiles}
+     * is true only labels from {@link #isTileLabel} become tiles; otherwise every metric becomes a tile.
+     * Returns the number of tiles placed.
      */
     private int layoutTiles(java.util.List<Metric> list, java.util.List<Hit> hits, float left, float top,
-                            float innerW, int cols, float tileH, float gapY, boolean residentTiles) {
-        float gapX = 8f;
+                            float innerW, int cols, boolean residentTiles) {
+        float gapX = 8f, tileH = CARD_TILE_H, gapY = CARD_TILE_GAP;
         float tileW = (innerW - gapX * (cols - 1)) / cols;
         int idx = 0;
         for (int i = 0; i < list.size(); i++) {
@@ -4041,12 +4138,18 @@ public final class SimApp extends ApplicationAdapter {
             m.tileY = top - row * (tileH + gapY) - tileH;
             m.tileW = tileW;
             m.tileH = tileH;
-            m.tileIconX = m.tileX + 21f;
+            m.tileIconX = m.tileX + 26f;
             m.tileIconY = m.tileY + tileH * 0.5f;
-            m.tileShowLabel = false;
-            pickTileFont(m, m.rawValue, tileW - 42f);
-            m.tileTextX = m.tileX + 38f;
-            m.tileTextY = m.tileY + tileH * 0.5f + (m.tileFontKind == 0 ? 7.5f : (m.tileFontKind == 1 ? 6.5f : 5.5f));
+            m.tileTextX = m.tileX + 48f;
+            m.tileShowLabel = true;
+            m.tileLabel = null;
+            m.tileCaption = tileCaptionFor(m.labelText);
+            m.tileLabelBelow = true;
+            m.tileLabelX = m.tileTextX;
+            m.tileLabelY = m.tileY + 17f;
+            m.tileValueMax = tileW - 48f - 10f;
+            pickTileFont(m, m.rawValue, m.tileValueMax);
+            m.tileTextY = m.tileY + (m.tileFontKind == 0 ? 38f : (m.tileFontKind == 1 ? 37f : 36f));
             hits.add(new Hit(m, m.tileX, m.tileY, m.tileW, m.tileH));
             idx++;
         }
@@ -4167,13 +4270,13 @@ public final class SimApp extends ApplicationAdapter {
                 addCompactMetric(IC_BREAD, "Цена хлеба", org != null ? f2(org.price) + " М" : "—");
                 addCompactMetric(IC_STORE, "Еды на полках", org != null ? food0(org.stock) : "—");
                 addCompactMetric(IC_QUEUE, "Очередь сейчас", org != null ? "" + org.queue.size() : "0");
-                addCompactMetric(IC_PEOPLE, "Кассиров", org != null ? filled + " из " + org.slots.size() : "—");
+                addCompactMetric(IC_PEOPLE, "Кассиров", org != null ? filled + "/" + org.slots.size() : "—");
                 ctx = org != null ? (org.isOpen(sim.tickOfDay()) ? "Открыто" : "Закрыто") + " · часы " + hhmm(org.openTick) + "–" + hhmm(org.closeTick) : "";
             }
             case FARM -> {
                 int filled = org != null ? filledSlots(org) : 0;
                 addCompactMetric(IC_CRATE, "Запас на складе", org != null ? food(org.stock) : "—");
-                addCompactMetric(IC_PEOPLE, "Рабочих", org != null ? filled + " из " + org.slots.size() : "—");
+                addCompactMetric(IC_PEOPLE, "Рабочих", org != null ? filled + "/" + org.slots.size() : "—");
                 addCompactMetric(IC_LEAF, "Урожай года", String.format(Locale.ROOT, "×%.2f", sim.harvestShock));
                 addCompactMetric(IC_SUN, "Погода", sim.weather.label);
                 ctx = org != null ? (org.isOpen(sim.tickOfDay()) ? "Открыто" : "Закрыто") + " · часы " + hhmm(org.openTick) + "–" + hhmm(org.closeTick) : "";
@@ -4181,14 +4284,14 @@ public final class SimApp extends ApplicationAdapter {
             case SCHOOL -> {
                 int filled = org != null ? filledSlots(org) : 0;
                 addCompactMetric(IC_CAP, "Учеников", "" + countSchoolAge());
-                addCompactMetric(IC_PEOPLE, "Учителей", org != null ? filled + " из " + org.slots.size() : "—");
+                addCompactMetric(IC_PEOPLE, "Учителей", org != null ? filled + "/" + org.slots.size() : "—");
                 addCompactMetric(IC_CHECK, "Учитель на месте", org != null && staffOnDutySim(org) ? "да" : "нет");
-                addCompactMetric(IC_CLOCK, "Занятия", org != null ? hhmm(org.openTick) + "–" + hhmm(org.closeTick) : "—");
+                addCompactMetric(IC_CLOCK, "Занятия", org != null ? shortHour(org.openTick) + "–" + shortHour(org.closeTick) + " ч" : "—");
                 ctx = org != null ? (org.isOpen(sim.tickOfDay()) ? "Открыто" : "Закрыто") + " · обучение бесплатное" : "";
             }
             case TOWN_HALL -> {
                 int filled = org != null ? filledSlots(org) : 0;
-                addCompactMetric(IC_PEOPLE, "Писарей", org != null ? filled + " из " + org.slots.size() : "—");
+                addCompactMetric(IC_PEOPLE, "Писарей", org != null ? filled + "/" + org.slots.size() : "—");
                 addCompactMetric(IC_CHECK, "На смене", org != null && staffOnDutySim(org) ? "да" : "нет");
                 addCompactMetric(IC_ID, "Граждан в городе", "" + countCitizens());
                 addCompactMetric(IC_TAG, "Пошлина за регистрацию", coins0(params.population.registrationFee));
@@ -4196,7 +4299,7 @@ public final class SimApp extends ApplicationAdapter {
             }
             case HOSPITAL -> {
                 int filled = org != null ? filledSlots(org) : 0;
-                addCompactMetric(IC_PEOPLE, "Лекарей", org != null ? filled + " из " + org.slots.size() : "—");
+                addCompactMetric(IC_PEOPLE, "Лекарей", org != null ? filled + "/" + org.slots.size() : "—");
                 addCompactMetric(IC_CHECK, "На смене", org != null && staffOnDutySim(org) ? "да" : "нет");
                 addCompactMetric(IC_THERMO, "Болеют сейчас", "" + sim.sickCount());
                 addCompactMetric(IC_TAG, "Приём", coins0(params.kinds.hospital.fee));
@@ -4228,7 +4331,7 @@ public final class SimApp extends ApplicationAdapter {
                 int filled = org != null ? filledSlots(org) : 0;
                 addCompactMetric(IC_HAMMER, "Готовность", String.format(Locale.ROOT, "%.0f%%", pr * 100));
                 addCompactMetric(IC_CLOCK, "Сделано", String.format(Locale.ROOT, "%.0f из %.0f ч", pr * need, need));
-                addCompactMetric(IC_PEOPLE, "Бригада", filled + " из " + (org != null ? org.slots.size() : 0));
+                addCompactMetric(IC_PEOPLE, "Бригада", filled + "/" + (org != null ? org.slots.size() : 0));
                 String forWhom = b.plannedType == Building.Type.HOUSE
                         ? (b.plannedAgent >= 0 && b.plannedAgent < sim.agents.size() && sim.agents.get(b.plannedAgent).alive
                         ? sim.agents.get(b.plannedAgent).name : null) : null;
@@ -4394,13 +4497,17 @@ public final class SimApp extends ApplicationAdapter {
     /** The wing is on screen (sliding out, open, or retracting). While it is, the info card steps aside. */
     private boolean chartFlyVisible() { return chartFlyAnim > 0.0001f; }
 
-    /** The card is drawn and clickable only when the chart wing is not covering its place. */
-    private boolean cardShown() { return infoCardVisible() && !chartFlyVisible(); }
+    /**
+     * The card stays on screen while its own chart unfolds below it; it only steps aside for the summary's chart,
+     * which slides out beside the summary into the card's column.
+     */
+    private boolean cardShown() { return infoCardVisible() && !(chartFlyVisible() && chartOrigin == 1); }
 
     /** Opens (or switches) the wing to a figure of the summary: it slides out to the right of the summary. */
     private void openChartFromSummary(String label) {
         if (label == null || !seriesDefs.containsKey(label)) return;
         if (!chartFlyOpen || chartOrigin != 1) chartFlyAnim = 0f;
+        if (chartRestoreCard) { cardExpanded = true; chartRestoreCard = false; }   // leaving the card chart behind
         chartOrigin = 1;
         chartFlyLabel = label;
         chartCardDef = null;
@@ -4410,8 +4517,10 @@ public final class SimApp extends ApplicationAdapter {
     }
 
     /**
-     * Opens (or switches) the wing to a figure of the selected resident / building card. It drops down from the top
-     * card; the data comes from the per-object daily history. Returns false when this figure has no history.
+     * Opens (or switches) the wing to a figure of the selected resident / building card. It hangs under the compact
+     * card in the card's own column and unfolds downward from it; an expanded card first folds back to compact (and
+     * is restored when the chart closes). The data comes from the per-object daily history. Returns false when
+     * this figure has no history.
      */
     private boolean openChartFromCard(String label) {
         SeriesDef def = null;
@@ -4466,11 +4575,19 @@ public final class SimApp extends ApplicationAdapter {
         chartCardLabel = label;
         chartFlyLabel = null;
         chartFlyOpen = true;
+        // the chart hangs under the COMPACT card: an expanded card folds back to compact while its chart is open
+        if (cardExpanded) {
+            chartRestoreCard = true;
+            cardExpanded = false;
+        }
         return true;
     }
 
     private void closeChart() {
         chartFlyOpen = false;
+        // if the chart was opened from an expanded card, the card expands again once the chart has folded away
+        // (see updateUiAnim); switching to a summary chart or selecting something else simply forgets that
+        if (chartRestoreCard && chartOrigin != 2) chartRestoreCard = false;
     }
 
     /** Name of the object whose history is shown (for the wing title when opened from the info card). */
@@ -4481,13 +4598,13 @@ public final class SimApp extends ApplicationAdapter {
     }
 
     private void prepareFlyChart() {
-        float x = chartXNow(), y = chartYNow(), hh = sumHNow(), top = y + hh;
+        float x = chartXNow(), y = chartYNow(), hh = chartHNow(), top = y + hh;
         boolean cardSrc = chartOrigin == 2;
-        // Grab handle on the moving edge of the wing: it slides out to the right of the summary -> right edge;
-        // it drops from the top when opened from a card -> bottom edge (hanging just under it).
+        // Grab handle on the moving edge of the wing: beside the summary it slides out to the right -> right edge;
+        // below the card it unfolds downward -> the handle rides the moving bottom edge (the reveal line)
         if (cardSrc) {
             flyCollapseX = x + (CHART_W - HANDLE_LONG) * 0.5f;
-            flyCollapseY = y - HANDLE_SHORT - 2f;
+            flyCollapseY = chartRevealY() - HANDLE_SHORT - 2f;
         } else {
             flyCollapseX = x + CHART_W - HANDLE_SHORT * 0.5f;
             flyCollapseY = y + hh * 0.5f - HANDLE_LONG * 0.5f;
@@ -4578,7 +4695,7 @@ public final class SimApp extends ApplicationAdapter {
     /** Background of the chart wing: card, header blocks, grid, area under the curve, origin tag and the grab handle. */
     private void drawChartFlyShapes() {
         if (!chartFlyVisible() || chartOrigin == 0) return;
-        float x = chartXNow(), y = chartYNow(), hh = sumHNow(), top = y + hh;
+        float x = chartXNow(), y = chartYNow(), hh = chartHNow(), top = y + hh;
         boolean cardSrc = chartOrigin == 2;
         float hdr = 0f;
         card(x, y, CHART_W, hh);
@@ -4678,7 +4795,7 @@ public final class SimApp extends ApplicationAdapter {
 
     private void drawChartFlyText() {
         if (!chartFlyVisible() || chartOrigin == 0 || flyDef == null) return;
-        float x = chartXNow(), y = chartYNow(), hh = sumHNow(), top = y + hh;
+        float x = chartXNow(), y = chartYNow(), hh = chartHNow(), top = y + hh;
         boolean cardSrc = chartOrigin == 2;
         float hdr = 0f;
         float left = x + 24f, right = x + CHART_W - 24f;
@@ -4970,7 +5087,7 @@ public final class SimApp extends ApplicationAdapter {
 
         // ---- summary: the open sheet (handle, tabs, view toggle, figures) or the collapsed rail
         if (sheetS) {
-            sumHandleHover = inRect(mx, my, sumHandleX, sumHandleY, HANDLE_SHORT, HANDLE_LONG);
+            sumHandleHover = overHandle(mx, my, sumHandleX, sumHandleY, HANDLE_SHORT, HANDLE_LONG);
             detailBtnHover = inRect(mx, my, detailBtnX, detailBtnY, detailBtnW, detailBtnH);
             if (my >= sumTabY && my <= sumTabY + TAB_H) {
                 for (int i = 0; i < SUMMARY_TABS.length; i++) {
@@ -4982,7 +5099,7 @@ public final class SimApp extends ApplicationAdapter {
             else if (sumTabHover >= 0) summaryCaption = SUMMARY_TAG_CAPTIONS[sumTabHover <= 2 ? 0 : 1];
             else summaryCaption = captionFor(summaryActive, "Наведите на показатель — расшифровка; клик — график");
         } else {
-            if (inRect(mx, my, railHandleX, railHandleY, HANDLE_SHORT, HANDLE_LONG)) {
+            if (overHandle(mx, my, railHandleX, railHandleY, HANDLE_SHORT, HANDLE_LONG)) {
                 railHandleHover = true;
                 tipText = "Развернуть сводку";
                 glyphs.setText(fontSmall, tipText);
@@ -5007,8 +5124,8 @@ public final class SimApp extends ApplicationAdapter {
         // ---- chart wing: handle and the hover crosshair
         if (chartFlyVisible() && chartOrigin != 0) {
             boolean cardSrc = chartOrigin == 2;
-            chartFlyCollapseHover = cardSrc ? inRect(mx, my, flyCollapseX, flyCollapseY, HANDLE_LONG, HANDLE_SHORT)
-                    : inRect(mx, my, flyCollapseX, flyCollapseY, HANDLE_SHORT, HANDLE_LONG);
+            chartFlyCollapseHover = cardSrc ? overHandle(mx, my, flyCollapseX, flyCollapseY, HANDLE_LONG, HANDLE_SHORT)
+                    : overHandle(mx, my, flyCollapseX, flyCollapseY, HANDLE_SHORT, HANDLE_LONG);
             if (chartFlyCollapseHover) {
                 tipText = cardSrc ? "Закрыть график" : "Закрыть график";
                 glyphs.setText(fontSmall, tipText);
@@ -5025,7 +5142,7 @@ public final class SimApp extends ApplicationAdapter {
         }
 
         // ---- legend (bottom-right): the pill stays in the corner and toggles the sheet; the sheet's top-edge handle lowers it
-        if (sheetL && inRect(mx, my, legendHandleX, legendHandleY, HANDLE_LONG, HANDLE_SHORT)) {
+        if (sheetL && overHandle(mx, my, legendHandleX, legendHandleY, HANDLE_LONG, HANDLE_SHORT)) {
             legendHandleHover = true;
             tipText = "Свернуть легенду";
             glyphs.setText(fontSmall, tipText);
@@ -5049,7 +5166,7 @@ public final class SimApp extends ApplicationAdapter {
             if (tipX + tw > w - 12f) tipX = Math.max(12f, upravaPillX() - tw - 10f);
             tipY = upravaPillY() + 8f;
         } else if (upravaSheetVisible()) {
-            upravaCollapseHover = inRect(mx, my, upravaCollapseX, upravaCollapseY, HANDLE_LONG, HANDLE_SHORT);
+            upravaCollapseHover = overHandle(mx, my, upravaCollapseX, upravaCollapseY, HANDLE_LONG, HANDLE_SHORT);
             upravaToggleHover = inRect(mx, my, upravaToggleX, upravaToggleY, UPRAVA_TOGGLE_W, UPRAVA_TOGGLE_H);
             for (int i = 0; i < UPRAVA_KINDS.length; i++) {
                 if (inRect(mx, my, upravaOptX[i], upravaOptY[i], UPRAVA_OPT_W, UPRAVA_OPT_H)) { upravaOptHover = i; break; }
@@ -5088,7 +5205,7 @@ public final class SimApp extends ApplicationAdapter {
         navHoverFwd = false;
         String navTip = "", toggleTip = "";
         if (cardShown()) {
-            cardHandleHover = inRect(mx, my, cardHandleX, cardHandleY, HANDLE_LONG, HANDLE_SHORT);
+            cardHandleHover = overHandle(mx, my, cardHandleX, cardHandleY, HANDLE_LONG, HANDLE_SHORT);
             if (cardHandleHover) {
                 toggleTip = sheetC ? "Свернуть карточку" : "Развернуть карточку — все показатели, вкладки и списки";
                 if (!sheetC) tipText = "";   // compact card shows the tip in its caption line
@@ -5214,13 +5331,13 @@ public final class SimApp extends ApplicationAdapter {
                 else { fontSmall.setColor(INK[0], INK[1], INK[2], 1f); fontSmall.draw(batch, m.tileValue, m.tileTextX, m.tileTextY); }
                 if (m.tileShowLabel) {
                     fontSmall.setColor(INK_SOFT[0], INK_SOFT[1], INK_SOFT[2], 0.95f);
-                    String tl = m.tileLabel != null ? m.tileLabel : m.labelText;
+                    String tl = m.tileLabel != null ? m.tileLabel : (m.tileCaption != null ? m.tileCaption : m.labelText);
                     if (m.tileLabel != null) {
                         // narrow compact-card tile: the short caption is centred under the value across the whole tile
                         String fitted = fit(fontSmall, tl, m.tileW - 14f);
                         glyphs.setText(fontSmall, fitted);
                         fontSmall.draw(batch, fitted, m.tileX + (m.tileW - glyphs.width) * 0.5f, m.tileLabelY);
-                    } else if (m.tileLabelBelow) fontSmall.draw(batch, fit(fontSmall, tl, m.tileW - 46f), m.tileLabelX, m.tileLabelY);
+                    } else if (m.tileLabelBelow) fontSmall.draw(batch, fit(fontSmall, tl, m.tileW - 44f), m.tileLabelX, m.tileLabelY);
                     else drawRight(fontSmall, fit(fontSmall, tl, m.tileW * 0.56f), m.tileLabelRight, m.tileLabelY);
                 }
                 continue;
@@ -5386,10 +5503,10 @@ public final class SimApp extends ApplicationAdapter {
     }
 
     private void addResidentMetrics(Agent a, Household hh, float iconX, float labelX, float rightX, float maxW) {
-        float y = expandedCardY() + CARD_H - 96f;
+        float y = sheetTop() - 96f;
         java.util.List<Metric> list = infoMetrics;
         int houseNo = hh.homeBuilding < 0 ? 0 : houseNumber(hh.homeBuilding);
-        String home = houseNo > 0 ? "дом №" + houseNo : "БЕЗДОМНАЯ";
+        String home = houseNo > 0 ? "дом №" + houseNo : "без дома";
         boolean homeLink = residentNavTarget(a, "Дом") != null;
         boolean workLink = residentNavTarget(a, "Работа") != null;
         boolean parentLink = residentNavParentId(a, "Родитель") >= 0;
@@ -5465,7 +5582,7 @@ public final class SimApp extends ApplicationAdapter {
     }
 
     private void addHouseMetrics(Building b, float iconX, float labelX, float rightX, float maxW) {
-        float y = expandedCardY() + CARD_H - 96f;
+        float y = sheetTop() - 96f;
         java.util.List<Metric> list = infoMetrics;
         Household hh = b.householdId >= 0 && b.householdId < sim.households.size() ? sim.households.get(b.householdId) : null;
         if (hh == null) {
@@ -5492,7 +5609,7 @@ public final class SimApp extends ApplicationAdapter {
     }
 
     private void addWorkplaceMetrics(Building b, Org org, float iconX, float labelX, float rightX, float maxW) {
-        float y = expandedCardY() + CARD_H - 96f;
+        float y = sheetTop() - 96f;
         java.util.List<Metric> list = infoMetrics;
         if (org == null) {
             addMetric(list, IC_INFO, "Организация", "не найдена", iconX, labelX, rightX, y, maxW);
@@ -5552,7 +5669,7 @@ public final class SimApp extends ApplicationAdapter {
     }
 
     private void addSiteMetrics(Building b, Org org, float iconX, float labelX, float rightX, float maxW) {
-        float y = expandedCardY() + CARD_H - 96f;
+        float y = sheetTop() - 96f;
         java.util.List<Metric> list = infoMetrics;
         double pr = Math.max(0.0, Math.min(1.0, b.progress));
         double need = Math.max(1.0, b.workHours(params));
@@ -5580,7 +5697,7 @@ public final class SimApp extends ApplicationAdapter {
 
     /** Facts of a street lamp or a planted tree: what it does for the neighbours and when it appeared. */
     private void addAmenityMetrics(Building b, float iconX, float labelX, float rightX, float maxW) {
-        float y = expandedCardY() + CARD_H - 96f;
+        float y = sheetTop() - 96f;
         java.util.List<Metric> list = infoMetrics;
         int day = (int) (b.builtTick / Math.max(1, params.sim.ticksPerDay)) + 1;
         if (b.type == Building.Type.LAMP) {
@@ -5600,14 +5717,15 @@ public final class SimApp extends ApplicationAdapter {
             addMetric(list, IC_FLAME, "Меньше обиды", grown ? "−" + f2(params.town.treeGrievanceReliefPerDay()) + "/день" : "—", iconX, labelX, rightX, y, maxW); y -= 24f;
             addMetric(list, IC_SHIELD, "Прибавка доверия", grown ? "+" + f2(params.town.treeTrustPerDay()) + "/день" : "—", iconX, labelX, rightX, y, maxW); y -= 24f;
             addMetric(list, IC_CLOCK, "Посажено", "день " + day, iconX, labelX, rightX, y, maxW); y -= 24f;
-            addMetric(list, IC_CLOCK, "Станет взрослым", grown ? "уже взрослое" : "через ~" + Math.max(1, (int) Math.ceil((params.town.treeMatureGrowth - b.growth) * params.town.treeMatureDays)) + " дн.", iconX, labelX, rightX, y, maxW);
+            boolean fullGrown = b.growth >= 0.95;
+            addMetric(list, IC_CLOCK, "Станет взрослым", fullGrown ? "уже взрослое" : "через ~" + Math.max(1, (int) Math.ceil((0.95 - b.growth) * params.town.treeMatureDays)) + " дн.", iconX, labelX, rightX, y, maxW);
         }
     }
 
     private void drawInfoTitleAt(String title, float cardX, float top) {
         // header layout: [←] [→] colour dot, title ... (the grab handle hangs under the bottom edge, the badge on the tab row)
-        float titleMax = Math.max(80f, CARD_W - 92f - 18f);
-        float tx = cardX + 92f;
+        float titleMax = Math.max(80f, CARD_W - 100f - 18f);
+        float tx = cardX + 100f;
         fontName.setColor(PRIMARY[0], PRIMARY[1], PRIMARY[2], 1f);
         glyphs.setText(fontName, title);
         if (glyphs.width <= titleMax) {
@@ -5833,6 +5951,12 @@ public final class SimApp extends ApplicationAdapter {
 
     private static String hhmm(int tickOfDay) {
         return String.format(Locale.ROOT, "%02d:%02d", tickOfDay / 6, (tickOfDay % 6) * 10);
+    }
+
+    /** Compact hour for narrow tiles: 8:00 → "8", 14:30 → "14:30" (used by "8–14 ч"). */
+    private static String shortHour(int tickOfDay) {
+        int h = tickOfDay / 6, m = (tickOfDay % 6) * 10;
+        return m == 0 ? "" + h : String.format(Locale.ROOT, "%d:%02d", h, m);
     }
 
     private String describeTask(Agent a) {
