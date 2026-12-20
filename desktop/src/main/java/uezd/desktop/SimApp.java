@@ -3757,6 +3757,10 @@ public final class SimApp extends ApplicationAdapter {
             case "Пошлина за регистрацию" -> "плата за оформление, М (монеты)";
             case "Ставка писаря" -> "зарплата писаря, М/ч (монет в час)";
             case "Граждан в городе" -> "все граждане городка, чел.";
+            case "Глава управы" -> "самый влиятельный писарь на ставке в управе — он решает, что строить";
+            case "Последнее решение" -> "последний заказ управы: вид работ и день, когда он начат";
+            case "Прошения" -> "просьбы жителей, обиженных на власть: чего им не хватает (копятся несколько дней)";
+            case "Прошений" -> "сколько прошений ждёт ответа управы, чел. (копятся несколько дней)";
             case "Лекарей" -> "занятые места лекарей";
             case "Вылечено" -> "пациенты, вылеченные в больнице, чел.";
             case "Сборы за лечение" -> "пошлины, уплаченные пациентами, М (монеты)";
@@ -4417,6 +4421,7 @@ public final class SimApp extends ApplicationAdapter {
         putSeries("Недоимка по жилью", "Недоимка по жилью", SF_MONEY, "", -1, s -> s.hhArrears);
         putSeries("Налог на жильё", "Налог на жильё", SF_MONEY2, "", 0, s -> params.fiscal.housingTaxPerDay);
         putSeries("Налог с зарплат", "Налог с зарплат", SF_PCT, "", 0, s -> params.fiscal.taxRate * 100.0);
+        putSeries("Прошений", "Прошений", SF_INT, "чел.", -1, s -> s.councilPetitions);
         // --- Рынок
         putSeries("Цена хлеба", "Цена хлеба", SF_MONEY2, "", -1, s -> s.priceAvg);
         putSeries("Еды в лавках", "Еды в лавках", SF_FOOD, "", 1, s -> s.shopStock);
@@ -5176,7 +5181,9 @@ public final class SimApp extends ApplicationAdapter {
             }
             if (upravaCollapseHover) tipText = "Свернуть управу";
             else if (upravaToggleHover) tipText = sim.autoBuild
-                    ? "Город заказывает работы сам — нажмите, чтобы строить вручную"
+                    ? (params.town.councilEnabled
+                            ? "Управа заказывает сама: дефицит служб, прошения и обида жителей — нажмите, чтобы строить вручную"
+                            : "Город заказывает работы сам — нажмите, чтобы строить вручную")
                     : "Работы идут по вашим заказам — нажмите, чтобы город строил сам";
             else if (upravaOptHover >= 0) tipText = "Заказать: " + UPRAVA_NAMES[upravaOptHover] + " · " + coins0(sim.publicWorkCost(UPRAVA_KINDS[upravaOptHover]));
             else if (upravaQueueHover >= 0) tipText = "Отменить последний заказ: " + upravaName(upravaQueueKinds[upravaQueueHover]);
@@ -5475,7 +5482,8 @@ public final class SimApp extends ApplicationAdapter {
             addMetric(list, IC_COIN, "Казна", coins(sim.treasury), iconX, labelX, rightX, y, maxW); y -= step;
             addMetric(list, IC_HOUSE_WARN, "Недоимка по жилью", f1(hhArrears) + " М", iconX, labelX, rightX, y, maxW); y -= step;
             addMetric(list, IC_HOUSE_COIN, "Налог на жильё", f2(params.fiscal.housingTaxPerDay) + " М/день", iconX, labelX, rightX, y, maxW); y -= step;
-            addMetric(list, IC_RECEIPT, "Налог с зарплат", pct(params.fiscal.taxRate * 100), iconX, labelX, rightX, y, maxW);
+            addMetric(list, IC_RECEIPT, "Налог с зарплат", pct(params.fiscal.taxRate * 100), iconX, labelX, rightX, y, maxW); y -= step;
+            addMetric(list, IC_NOTE, "Прошений", "" + Math.round(sim.councilPetitionsTotal()), iconX, labelX, rightX, y, maxW);
         } else if (summaryTab == 2) {
             // real-time: market
             addMetric(list, IC_BREAD, "Цена хлеба", f2(price) + " М", iconX, labelX, rightX, y, maxW); y -= step;
@@ -5652,7 +5660,12 @@ public final class SimApp extends ApplicationAdapter {
                 addMetric(list, IC_COIN, "Пошлина за регистрацию", coins0(params.population.registrationFee), iconX, labelX, rightX, y, maxW); y -= 24f;
                 addMetric(list, IC_CLOCK, "Часы работы", hours, iconX, labelX, rightX, y, maxW); y -= 24f;
                 addMetric(list, IC_COIN, "Ставка писаря", f2(params.kinds.hall.wagePerHour) + " М/ч", iconX, labelX, rightX, y, maxW); y -= 24f;
-                addMetric(list, IC_PEOPLE, "Граждан в городе", "" + countCitizens(), iconX, labelX, rightX, y, maxW);
+                addMetric(list, IC_PEOPLE, "Граждан в городе", "" + countCitizens(), iconX, labelX, rightX, y, maxW); y -= 24f;
+                // the council's own decision: who signs it, what was ordered last and how many petitions are waiting
+                String head = sim.councilHeadId >= 0 && sim.councilHeadId < sim.agents.size() ? sim.agents.get(sim.councilHeadId).name : "нет писарей";
+                addMetric(list, IC_PERSON, "Глава управы", head, iconX, labelX, rightX, y, maxW); y -= 24f;
+                addMetric(list, IC_LIST, "Последнее решение", councilLastDecision(), iconX, labelX, rightX, y, maxW); y -= 24f;
+                addMetric(list, IC_NOTE, "Прошения", councilPetitionsSummary(), iconX, labelX, rightX, y, maxW);
             }
             case HOSPITAL -> {
                 addMetric(list, IC_PEOPLE, "Лекарей", filled + " из " + org.slots.size(), iconX, labelX, rightX, y, maxW); y -= 24f;
@@ -5795,6 +5808,43 @@ public final class SimApp extends ApplicationAdapter {
             if (a.alive && a.age >= params.population.schoolAgeMin && a.age < params.population.workAge) n++;
         }
         return n;
+    }
+
+    /** Short name of a public work kind for the council lines ("Школа", "Фонарь"…). */
+    private static String councilKindName(Building.Type kind) {
+        if (kind == null) return "—";
+        return switch (kind) {
+            case SHOP -> "Лавка";
+            case SCHOOL -> "Школа";
+            case HOSPITAL -> "Больница";
+            case LAMP -> "Фонарь";
+            case TREE -> "Дерево";
+            default -> "—";
+        };
+    }
+
+    /** The last council order as shown in the town hall card: "Школа · день 151" or "пока нет". */
+    private String councilLastDecision() {
+        if (sim.lastCouncilKind == null) return "пока нет";
+        return councilKindName(sim.lastCouncilKind) + " · день " + sim.lastCouncilDay;
+    }
+
+    /** Petitions waiting for the council: total and up to two largest kinds, e.g. "12 · школа 9, свет 3". */
+    private String councilPetitionsSummary() {
+        double total = sim.councilPetitionsTotal();
+        if (total < 0.5) return "0";
+        Building.Type[] kinds = {Building.Type.SCHOOL, Building.Type.LAMP, Building.Type.TREE, Building.Type.SHOP, Building.Type.HOSPITAL};
+        String[] names = {"школа", "фонари", "деревья", "еда", "лечение"};
+        int first = -1, second = -1;
+        for (int i = 0; i < kinds.length; i++) {
+            if (sim.councilPetition(kinds[i]) < 0.5) continue;
+            if (first < 0 || sim.councilPetition(kinds[i]) > sim.councilPetition(kinds[first])) { second = first; first = i; }
+            else if (second < 0 || sim.councilPetition(kinds[i]) > sim.councilPetition(kinds[second])) second = i;
+        }
+        StringBuilder sb = new StringBuilder("" + Math.round(total));
+        if (first >= 0) sb.append(" · ").append(names[first]).append(" ").append(Math.round(sim.councilPetition(kinds[first])));
+        if (second >= 0) sb.append(", ").append(names[second]).append(" ").append(Math.round(sim.councilPetition(kinds[second])));
+        return sb.toString();
     }
 
     private String shortRole(Agent a) {

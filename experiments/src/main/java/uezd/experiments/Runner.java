@@ -267,7 +267,7 @@ public final class Runner {
 
     private static void writeDaily(Path file, Simulation sim) throws IOException {
         try (BufferedWriter w = Files.newBufferedWriter(file, StandardCharsets.UTF_8)) {
-            w.write("day,season,weather,pop,adults,employed,unempRate,satiety,energy,health,mood,trust,grievance,aggrieved,blameGov,gini,price,shopStock,avgQueue,maxQueue,starving,births,deaths,starveDeaths,purchases,giveups,stockouts,foodTotal,moneyTotal,treasury,taxes,allowance,homeless,vacantHouses,evictions,housingTax,citizens,schoolKids,registrations,sick,illnessCases,illnessDeaths,healedCases,treatmentFees,houses,constructionSites,housesBuilt,harvestShock,talks,ties,shops,schools,hospitals,lamps,trees,litShare,greenShare,civicSites,civicBuilt,lampsBuilt,treesPlanted,strolls,hhArrears,hhFood,hhMoney,spoiledFood");
+            w.write("day,season,weather,pop,adults,employed,unempRate,satiety,energy,health,mood,trust,grievance,aggrieved,blameGov,gini,price,shopStock,avgQueue,maxQueue,starving,births,deaths,starveDeaths,purchases,giveups,stockouts,foodTotal,moneyTotal,treasury,taxes,allowance,homeless,vacantHouses,evictions,housingTax,citizens,schoolKids,registrations,sick,illnessCases,illnessDeaths,healedCases,treatmentFees,houses,constructionSites,housesBuilt,harvestShock,talks,ties,shops,schools,hospitals,lamps,trees,litShare,greenShare,civicSites,civicBuilt,lampsBuilt,treesPlanted,councilPetitions,strolls,hhArrears,hhFood,hhMoney,spoiledFood");
             w.newLine();
             for (DailySnapshot s : sim.daily) {
                 double unemp = s.adults > 0 ? (double) s.unemployedAdults / s.adults : 0;
@@ -287,7 +287,7 @@ public final class Runner {
                         "" + s.conversations, "" + s.ties,
                         "" + s.shops, "" + s.schools, "" + s.hospitals, "" + s.lamps, "" + s.trees,
                         r3(s.litShare), r3(s.greenShare), "" + s.civicSites,
-                        "" + s.civicBuilt, "" + s.lampsBuilt, "" + s.treesPlanted, "" + s.strolls,
+                        "" + s.civicBuilt, "" + s.lampsBuilt, "" + s.treesPlanted, r2(s.councilPetitions), "" + s.strolls,
                         r2(s.hhArrears), r2(s.hhFood), r2(s.hhMoney), r2(s.spoiledFood)));
                 w.newLine();
             }

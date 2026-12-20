@@ -70,6 +70,11 @@ public final class RunSummary {
     public long civicBuilt;
     public long lampsBuilt;
     public long treesPlanted;
+    /** The council: decisions taken, days without a clerk, days blocked by the treasury reserve, petitions at end. */
+    public long councilDecisions;
+    public long councilNoClerkDays;
+    public long councilMoneyBlockedDays;
+    public double councilPetitionsEnd;
     public long strolls;
     public int citizensEnd;
     public int schoolKidsEnd;
@@ -153,6 +158,10 @@ public final class RunSummary {
         m.put("civicBuilt", civicBuilt);
         m.put("lampsBuilt", lampsBuilt);
         m.put("treesPlanted", treesPlanted);
+        m.put("councilDecisions", councilDecisions);
+        m.put("councilNoClerkDays", councilNoClerkDays);
+        m.put("councilMoneyBlockedDays", councilMoneyBlockedDays);
+        m.put("councilPetitionsEnd", round(councilPetitionsEnd));
         m.put("strolls", strolls);
         m.put("citizensEnd", citizensEnd);
         m.put("schoolKidsEnd", schoolKidsEnd);

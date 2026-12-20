@@ -121,6 +121,23 @@ public final class Simulation {
     public final ArrayDeque<Building.Type> orders = new ArrayDeque<>();
     /** The town orders public works by itself (see town.autoBuild); council orders are always carried out. */
     public boolean autoBuild;
+    // --- the council (the town's own government): observability of its basic elements ------------------------
+    /** Decisions taken by the simulated council so far (one per started public work). */
+    public long councilDecisions = 0;
+    /** Days the council could not sit because the hall has no clerk on staff. */
+    public long councilNoClerkDays = 0;
+    /** Days the council wanted to build but could not keep the treasury reserve. */
+    public long councilMoneyBlockedDays = 0;
+    /** Kind and day of the last council order (day -1 when it never ordered anything) and why it was chosen. */
+    public Building.Type lastCouncilKind = null;
+    public int lastCouncilDay = -1;
+    public String lastCouncilWhy = "";
+    /** Head clerk who signs the council's decisions: the most influential clerk on staff, -1 when the hall is empty. */
+    public int councilHeadId = -1;
+    /** Accumulated residents' petitions by kind of public work (index = TOWN_SERVICES order). */
+    private final double[] councilPetitions = new double[5];
+    /** Fresh petitions filed today (before ageing), same order. */
+    private final double[] councilPetitionsToday = new double[5];
     /** Strolls started by residents (idle time spent at the square or under a tree). */
     public long strolls = 0;
     /** Random multiplier of the harvest for the current year (see nature.harvestShockSd). */
@@ -2833,24 +2850,212 @@ public final class Simulation {
             pending++;
         }
         if (!tp.autoBuild) return;
-        // 2) automatic care: the most over-loaded enabled service gets a new object
+        if (!tp.councilEnabled) {
+            // 2a) legacy rule: the most over-loaded enabled service gets a new object, no people involved
+            for (int free = tp.maxSites - pending; free > 0; free--) {
+                Building.Type want = null;
+                double worstLoad = 1.0;
+                for (int si = 0; si < TOWN_SERVICES.length; si++) {
+                    Building.Type kind = TOWN_SERVICES[si];
+                    if (!serviceEnabled(kind)) continue;
+                    double load = serviceDemand(kind, residents, pupils, houses) / Math.max(1e-9, serviceNorm(kind) * have[si]);
+                    if (load > worstLoad) { worstLoad = load; want = kind; }
+                }
+                if (want == null) break;
+                double cost = kindParams(want).cost;
+                if (treasury - cost < p.fiscal.treasuryReserve) break;
+                if (!startPublicWorks(want)) break;
+                treasury -= cost;
+                worksSpent += cost;
+                have[serviceIndex(want)]++;
+            }
+            return;
+        }
+        // 2b) the council: the clerks on staff decide, weighing the priority of each kind of work
+        Agent head = councilHead();
+        councilHeadId = head != null ? head.id : -1;
+        if (head == null) { councilNoClerkDays++; return; }
+        double pressure = councilPublicPressure();
+        double infWeight = 0.4 + 0.6 * clamp01(head.influence / 100.0);
+        double noiseSigma = tp.gavelNoise * (1.4 - head.will); // a wilful head sticks to the priority, a timid one wavers
+        boolean blockedByMoney = false;
         for (int free = tp.maxSites - pending; free > 0; free--) {
             Building.Type want = null;
-            double worstLoad = 1.0;
+            double bestScore = Double.NEGATIVE_INFINITY;
+            String why = "";
             for (int si = 0; si < TOWN_SERVICES.length; si++) {
                 Building.Type kind = TOWN_SERVICES[si];
                 if (!serviceEnabled(kind)) continue;
                 double load = serviceDemand(kind, residents, pupils, houses) / Math.max(1e-9, serviceNorm(kind) * have[si]);
-                if (load > worstLoad) { worstLoad = load; want = kind; }
+                double deficit = Math.max(0.0, load - 1.0);
+                double petShare = councilPetitions[si] / Math.max(1, residents);
+                double priority = deficit + tp.petitionWeight * petShare;
+                if (priority <= 1e-9) continue;
+                priority *= councilIdeologyFactor(head, kind, tp.beliefLean, infWeight);
+                if (kind == Building.Type.LAMP || kind == Building.Type.TREE) priority *= 1.0 + pressure;
+                double score = priority + noiseSigma * rng.gumbel();
+                if (score > bestScore) {
+                    bestScore = score;
+                    want = kind;
+                    why = deficit > 0 && petShare > 0 ? "нехватка и прошения" : (deficit > 0 ? "нехватка" : "прошения");
+                }
             }
             if (want == null) break;
             double cost = kindParams(want).cost;
-            if (treasury - cost < p.fiscal.treasuryReserve) break;
+            if (treasury - cost < p.fiscal.treasuryReserve) { blockedByMoney = true; break; }
             if (!startPublicWorks(want)) break;
             treasury -= cost;
             worksSpent += cost;
-            have[serviceIndex(want)]++;
+            int si = serviceIndex(want);
+            have[si]++;
+            pending++;
+            councilPetitions[si] = 0.0;      // the order answers the petitions of this kind
+            councilDecisions++;
+            lastCouncilKind = want;
+            lastCouncilDay = currentDay();
+            lastCouncilWhy = why;
         }
+        if (blockedByMoney) councilMoneyBlockedDays++;
+    }
+
+    // =====================================================================
+    // The council: clerks, petitions, public pressure, convictions
+    // =====================================================================
+
+    /** The head clerk: the most influential living clerk who holds a seat in a town hall (null if the hall is empty). */
+    private Agent councilHead() {
+        Agent best = null;
+        for (int i = 0; i < agents.size(); i++) {
+            Agent a = agents.get(i);
+            if (!a.alive || a.jobOrg < 0 || a.jobSlot < 0 || a.jobOrg >= orgs.size()) continue;
+            Org org = orgs.get(a.jobOrg);
+            if (org.type != Org.Type.ADMIN) continue;
+            if (a.jobSlot >= org.slots.size() || org.slots.get(a.jobSlot).workerId != a.id) continue;
+            if (best == null || a.influence > best.influence) best = a;
+        }
+        return best;
+    }
+
+    /** How many living clerks hold a seat in the town hall(s). */
+    public int councilClerks() {
+        int n = 0;
+        for (int i = 0; i < agents.size(); i++) {
+            Agent a = agents.get(i);
+            if (!a.alive || a.jobOrg < 0 || a.jobSlot < 0 || a.jobOrg >= orgs.size()) continue;
+            Org org = orgs.get(a.jobOrg);
+            if (org.type == Org.Type.ADMIN && a.jobSlot < org.slots.size() && org.slots.get(a.jobSlot).workerId == a.id) n++;
+        }
+        return n;
+    }
+
+    /** Public mood as the council sees it: share blaming the government and the lack of trust (0..~1.2). */
+    private double councilPublicPressure() {
+        var tp = p.town;
+        int pop = 0, blameGov = 0;
+        double trustSum = 0;
+        for (int i = 0; i < agents.size(); i++) {
+            Agent a = agents.get(i);
+            if (!a.alive) continue;
+            pop++;
+            if (a.blame == Blame.GOVERNMENT) blameGov++;
+            trustSum += a.trust;
+        }
+        if (pop == 0) return 0;
+        double blameShare = blameGov / (double) pop;
+        double distrust = Math.max(0.0, 50.0 - trustSum / pop) / 50.0;
+        return blameShare * tp.blameUrgency + distrust * tp.distrustUrgency;
+    }
+
+    /**
+     * Convictions of the head clerk give each kind a natural pull along the three belief axes:
+     * equality → shop and school, order → school and hospital, tradition → lamp and tree.
+     */
+    private static double councilIdeologyFactor(Agent head, Building.Type kind, double beliefLean, double influenceWeight) {
+        double fit = switch (kind) {
+            case SHOP -> head.eqAxis;
+            case SCHOOL -> head.eqAxis * 0.8 + head.orderAxis * 0.6;
+            case HOSPITAL -> head.orderAxis;
+            case LAMP -> head.orderAxis * 0.4 + head.tradAxis * 0.9;
+            default -> head.tradAxis; // TREE
+        };
+        return Math.max(0.15, 1.0 + beliefLean * influenceWeight * fit);
+    }
+
+    /**
+     * Petitions: a resident whose grievance is high and who blames the government asks the council for the thing
+     * his household lacks most — bread (SHOP), a doctor (HOSPITAL), a school for the children (SCHOOL), a lamp or
+     * a tree near home. Petitions are counted per kind, age with town.petitionMemory and are reset for a kind
+     * when its order starts.
+     */
+    private void councilPetitionStep() {
+        var tp = p.town;
+        for (int si = 0; si < councilPetitionsToday.length; si++) councilPetitionsToday[si] = 0;
+        boolean on = tp.autoBuild && tp.councilEnabled;
+        if (on) {
+            int residents = 0, pupils = 0, houses = 0;
+            for (int i = 0; i < agents.size(); i++) {
+                Agent a = agents.get(i);
+                if (!a.alive) continue;
+                residents++;
+                if (a.age >= p.population.schoolAgeMin && a.age < p.population.workAge) pupils++;
+            }
+            int[] have = new int[TOWN_SERVICES.length];
+            for (int i = 0; i < buildings.size(); i++) {
+                Building b = buildings.get(i);
+                if (b.type == Building.Type.HOUSE) houses++;
+                Building.Type kind = b.type == Building.Type.CONSTRUCTION ? b.plannedType : b.type;
+                int idx = serviceIndex(kind);
+                if (idx >= 0) have[idx]++;
+            }
+            // a resident only petitions about a service that is really short of capacity (load above 1)
+            boolean[] shortOf = new boolean[TOWN_SERVICES.length];
+            for (int si = 0; si < TOWN_SERVICES.length; si++) {
+                Building.Type kind = TOWN_SERVICES[si];
+                double load = serviceDemand(kind, residents, pupils, houses) / Math.max(1e-9, serviceNorm(kind) * have[si]);
+                shortOf[si] = serviceEnabled(kind) && load > 1.0;
+            }
+            for (int i = 0; i < agents.size(); i++) {
+                Agent a = agents.get(i);
+                if (!a.alive || a.grievance < tp.petitionGrievance || a.blame != Blame.GOVERNMENT) continue;
+                Building.Type want = petitionKind(a, shortOf);
+                if (want != null) councilPetitionsToday[serviceIndex(want)] += 1.0;
+            }
+        }
+        for (int si = 0; si < councilPetitions.length; si++) {
+            councilPetitions[si] = on ? councilPetitions[si] * tp.petitionMemory + councilPetitionsToday[si] : 0.0;
+        }
+    }
+
+    /** The most pressing lack a troubled resident petitions about, among the services that are short of capacity. */
+    private Building.Type petitionKind(Agent a, boolean[] shortOf) {
+        if (a.satiety < p.needs.hungryThreshold && shortOf[serviceIndex(Building.Type.SHOP)]) return Building.Type.SHOP;
+        if (a.sick && shortOf[serviceIndex(Building.Type.HOSPITAL)]) return Building.Type.HOSPITAL;
+        Household hh = households.get(a.householdId);
+        if (shortOf[serviceIndex(Building.Type.SCHOOL)]) {
+            for (int k = 0; k < hh.members.size(); k++) {
+                Agent m = agents.get(hh.members.get(k));
+                if (m.alive && m.age >= p.population.schoolAgeMin && m.age < p.population.workAge) return Building.Type.SCHOOL;
+            }
+        }
+        if (hh.homeBuilding >= 0) {
+            Building home = buildings.get(hh.homeBuilding);
+            if (shortOf[serviceIndex(Building.Type.LAMP)] && !homeLit(home)) return Building.Type.LAMP;
+            if (shortOf[serviceIndex(Building.Type.TREE)] && !homeGreen(home)) return Building.Type.TREE;
+        }
+        return null;
+    }
+
+    /** Accumulated petitions for a kind of public work (residents who asked the council for it). */
+    public double councilPetition(Building.Type kind) {
+        int si = serviceIndex(kind);
+        return si >= 0 ? councilPetitions[si] : 0.0;
+    }
+
+    /** Total accumulated petitions across all kinds. */
+    public double councilPetitionsTotal() {
+        double sum = 0;
+        for (double v : councilPetitions) sum += v;
+        return sum;
     }
 
     /** Starts a municipal object: civic buildings take the next free lot, lamps and trees the best free spot by a street. */
@@ -3041,6 +3246,7 @@ public final class Simulation {
         payChildAllowance();
         housingStep();
         constructionStep();
+        councilPetitionStep();
         publicWorksStep();
         applyTreeGrowth();
         applyTownComfort();
@@ -3267,6 +3473,7 @@ public final class Simulation {
         s.civicBuilt = civicBuilt;
         s.lampsBuilt = lampsBuilt;
         s.treesPlanted = treesPlanted;
+        s.councilPetitions = councilPetitionsTotal();
         s.strolls = strolls;
 
         s.avgQueue = dayQueueSamples > 0 ? dayQueueSum / dayQueueSamples : 0;
@@ -3485,6 +3692,10 @@ public final class Simulation {
         r.civicBuilt = civicBuilt;
         r.lampsBuilt = lampsBuilt;
         r.treesPlanted = treesPlanted;
+        r.councilDecisions = councilDecisions;
+        r.councilNoClerkDays = councilNoClerkDays;
+        r.councilMoneyBlockedDays = councilMoneyBlockedDays;
+        r.councilPetitionsEnd = last != null ? last.councilPetitions : 0;
         r.strolls = strolls;
         r.citizensEnd = last.citizens;
         r.schoolKidsEnd = last.schoolKids;

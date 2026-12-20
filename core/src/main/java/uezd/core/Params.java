@@ -400,6 +400,25 @@ public class Params {
         public boolean improvementEnabled = true;
         /** The town orders public works by itself; when false only the council's (the player's) orders are built. */
         public boolean autoBuild = true;
+        // --- the council (the town's own government): basic elements of its decision, one weight per element
+        /** When true the council decides by itself: the clerks on staff weigh service deficits, residents' petitions,
+         *  public blame and distrust, and their own convictions (plus a little temper). When false the legacy rule
+         *  picks the single most over-loaded service without any noise or people. */
+        public boolean councilEnabled = true;
+        /** Temper of the council's choice: Gumbel noise added to every candidate's priority. */
+        public double gavelNoise = 0.25;
+        /** Weight of residents' petitions in a kind's priority (petition share of the population × this weight). */
+        public double petitionWeight = 6.0;
+        /** A resident petitions the council when grievance reaches this level (0..100). */
+        public double petitionGrievance = 25.0;
+        /** Daily retention of accumulated petitions (0.85: a petition stays influential for about a week). */
+        public double petitionMemory = 0.85;
+        /** How strongly the share of residents blaming the government pushes quick visible works (lamps, trees). */
+        public double blameUrgency = 0.8;
+        /** How strongly low public trust pushes quick visible works. */
+        public double distrustUrgency = 0.4;
+        /** How strongly the head clerk's convictions skew the choice (0 = a neutral official). */
+        public double beliefLean = 0.6;
         // --- norms: one object per this many residents / pupils / houses
         public double residentsPerShop = 150.0;
         public double pupilsPerSchool = 60.0;

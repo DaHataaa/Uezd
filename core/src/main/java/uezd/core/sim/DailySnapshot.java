@@ -92,6 +92,8 @@ public final class DailySnapshot {
     public long civicBuilt;
     public long lampsBuilt;
     public long treesPlanted;
+    /** Residents' petitions waiting for the council (aged total across all kinds of public work). */
+    public double councilPetitions;
     public long strolls;
     // household state and food losses (for the summary charts)
     public double hhMoney;

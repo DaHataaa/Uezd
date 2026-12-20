@@ -3,6 +3,7 @@ package uezd.core.sim;
 import org.junit.jupiter.api.Test;
 import uezd.core.Params;
 import uezd.core.model.Agent;
+import uezd.core.model.Blame;
 import uezd.core.model.Building;
 import uezd.core.model.Household;
 import uezd.core.model.Org;
@@ -18,6 +19,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -758,6 +760,175 @@ class SimulationTest {
         assertEquals(spentBefore + sim.publicWorkCost(Building.Type.TREE), sim.worksSpent, 1e-6, "the order is paid from the treasury");
         assertTrue(sim.orders.isEmpty());
         sim.checkInvariants();
+    }
+
+    // ------------------------------------------------------------------
+    // Council: basic elements of its own decision (clerks, deficits, petitions, pressure, convictions)
+    // ------------------------------------------------------------------
+
+    /** The head clerk as the simulation sees him (the most influential living clerk on a town-hall seat). */
+    private static Agent councilHeadIn(Simulation sim) {
+        Agent best = null;
+        for (Agent a : sim.agents) {
+            if (!a.alive || a.jobOrg < 0 || a.jobSlot < 0) continue;
+            Org org = sim.orgs.get(a.jobOrg);
+            if (org.type != Org.Type.ADMIN) continue;
+            if (best == null || a.influence > best.influence) best = a;
+        }
+        return best;
+    }
+
+    private static boolean hasSchoolChild(Simulation sim, Agent a) {
+        Params pp = new Params(); // default age limits: school starts at 6, work at 16
+        Household hh = sim.households.get(a.householdId);
+        for (int id : hh.members) {
+            Agent m = sim.agents.get(id);
+            if (m.alive && m.age >= pp.population.schoolAgeMin && m.age < pp.population.workAge) return true;
+        }
+        return false;
+    }
+
+    /** Public works (civic buildings, lamps, trees) of a given kind that are under construction right now. */
+    private static int plannedPublicSites(Simulation sim, Building.Type planned) {
+        int n = 0;
+        for (Building b : sim.buildings) {
+            if (b.type == Building.Type.CONSTRUCTION && b.plannedType == planned) n++;
+        }
+        return n;
+    }
+
+    private static int publicSites(Simulation sim) {
+        int n = 0;
+        for (Building b : sim.buildings) {
+            if (b.type == Building.Type.CONSTRUCTION && Simulation.isPublicWork(b.plannedType)) n++;
+        }
+        return n;
+    }
+
+    /** Civic-only scenario: the shop (1.27), school (1.27) and hospital (1.52) load are above norm from day one. */
+    private static final String[] CIVIC_START = {
+            "town.improvementEnabled=false", "town.maxSites=1", "town.gavelNoise=0.0", "town.beliefLean=0.0",
+            "fiscal.treasuryInitial=5000", "fiscal.treasuryReserve=200",
+            "kinds.shop.workHours=8", "kinds.school.workHours=8", "kinds.hospital.workHours=8"
+    };
+
+    @Test
+    void councilDeficitElementPicksTheMostOverloadedService() {
+        // no petitions, no convictions: the biggest deficit — the hospital (380/250) — is ordered first
+        Simulation sim = new Simulation(params(CIVIC_START), 1);
+        for (Agent a : sim.agents) { a.grievance = 0; a.blame = Blame.SELF; }
+        Agent head = councilHeadIn(sim);
+        assertNotNull(head, "the town hall has a head clerk");
+        sim.runDays(1);
+        assertEquals(Building.Type.HOSPITAL, sim.lastCouncilKind, "the largest deficit wins when nothing else interferes");
+        assertEquals("нехватка", sim.lastCouncilWhy);
+        assertEquals(1, sim.councilDecisions);
+        assertEquals(head.id, sim.councilHeadId, "the most influential clerk signs the decision");
+        assertEquals(0.0, sim.councilPetitionsTotal(), 1e-9, "nobody petitioned");
+        assertEquals(1, plannedPublicSites(sim, Building.Type.HOSPITAL), "the hospital site is started");
+        assertEquals(1, publicSites(sim), "no other public work was started");
+        sim.checkInvariants();
+    }
+
+    @Test
+    void councilPetitionsAmplifyAShortService() {
+        // 1) quiet town (see councilDeficitElementPicksTheMostOverloadedService): hospital first
+        Simulation quiet = new Simulation(params(CIVIC_START), 1);
+        for (Agent a : quiet.agents) { a.grievance = 0; a.blame = Blame.SELF; }
+        quiet.runDays(1);
+        assertEquals(Building.Type.HOSPITAL, quiet.lastCouncilKind);
+
+        // 2) same town, but families with school-age children are aggrieved and blame the government:
+        //    they petition for the school, which jumps ahead of the bigger hospital deficit
+        String[] overrides = java.util.Arrays.copyOf(CIVIC_START, CIVIC_START.length + 2);
+        overrides[CIVIC_START.length] = "town.petitionWeight=20.0";
+        overrides[CIVIC_START.length + 1] = "town.petitionGrievance=25.0";
+        Simulation loud = new Simulation(params(overrides), 1);
+        int petitioners = 0;
+        for (Agent a : loud.agents) {
+            boolean family = hasSchoolChild(loud, a);
+            a.blame = Blame.GOVERNMENT;
+            a.grievance = family ? 80 : 0;
+            if (family) petitioners++;
+        }
+        assertTrue(petitioners >= 40, "many residents live in families with school children: " + petitioners);
+        loud.runDays(1);
+        assertEquals(Building.Type.SCHOOL, loud.lastCouncilKind, "petitions push the school ahead of the hospital");
+        assertEquals("нехватка и прошения", loud.lastCouncilWhy);
+        assertEquals(0.0, loud.councilPetition(Building.Type.SCHOOL), 1e-9, "the order answers the school petitions");
+        assertEquals(1, plannedPublicSites(loud, Building.Type.SCHOOL), "the school site is started");
+        assertEquals(1, publicSites(loud), "no other public work was started");
+        assertTrue(loud.councilDecisions >= 1);
+        loud.checkInvariants();
+    }
+
+    @Test
+    void councilHeadConvictionsSkewTheChoice() {
+        // same deficits every time; only the convictions of the head clerk differ
+        String[] base = java.util.Arrays.copyOf(CIVIC_START, CIVIC_START.length + 2);
+        base[CIVIC_START.length] = "town.beliefLean=1.0";
+        base[CIVIC_START.length + 1] = "town.petitionWeight=0.0";
+
+        // an egalitarian, freedom-loving head: equality pulls to the shop, order pulls away from the hospital
+        Simulation liberal = new Simulation(params(base), 1);
+        Agent h1 = councilHeadIn(liberal);
+        assertNotNull(h1);
+        h1.eqAxis = 1.0; h1.orderAxis = -1.0; h1.tradAxis = 0.0;
+        for (Agent a : liberal.agents) a.grievance = 0;
+        liberal.runDays(1);
+        assertEquals(Building.Type.SHOP, liberal.lastCouncilKind, "an egalitarian head clerk builds the shop first");
+        liberal.checkInvariants();
+
+        // an order-loving head: order pulls to the hospital (and the school)
+        Simulation strict = new Simulation(params(base), 1);
+        Agent h2 = councilHeadIn(strict);
+        assertNotNull(h2);
+        h2.eqAxis = -1.0; h2.orderAxis = 1.0; h2.tradAxis = 0.0;
+        for (Agent a : strict.agents) a.grievance = 0;
+        strict.runDays(1);
+        assertEquals(Building.Type.HOSPITAL, strict.lastCouncilKind, "an order-loving head clerk builds the hospital first");
+        strict.checkInvariants();
+    }
+
+    @Test
+    void councilNeedsClerksAndLegacyRuleStaysAvailable() {
+        // legacy mode: no people involved, the most over-loaded service wins, the council counters stay at zero
+        String[] legacy = java.util.Arrays.copyOf(CIVIC_START, CIVIC_START.length + 1);
+        legacy[CIVIC_START.length] = "town.councilEnabled=false";
+        Simulation old = new Simulation(params(legacy), 1);
+        for (Agent a : old.agents) a.grievance = 0;
+        old.runDays(1);
+        assertEquals(0, old.councilDecisions, "the legacy rule does not use the council machinery");
+        assertNull(old.lastCouncilKind);
+        assertEquals(0.0, old.councilPetitionsTotal(), 1e-9);
+        // the legacy formula builds the single most over-loaded service: the hospital (380 / 250)
+        assertEquals(1, plannedPublicSites(old, Building.Type.HOSPITAL), "the legacy formula starts the most over-loaded service");
+        old.checkInvariants();
+
+        // council mode with an empty hall: nobody can sign an order, the day is counted as a day without a council
+        // (jobs are made unattractive so the dismissed clerks do not simply take their seats back during the day)
+        Params p = params(CIVIC_START);
+        p.utility.findJobBonus = -1_000_000.0;
+        Simulation empty = new Simulation(p, 1);
+        for (Agent a : empty.agents) a.grievance = 0;
+        for (Org org : empty.orgs) {
+            if (org.type != Org.Type.ADMIN) continue;
+            for (Org.Slot sl : org.slots) {
+                if (sl.workerId >= 0) {
+                    Agent w = empty.agents.get(sl.workerId);
+                    w.jobOrg = -1;
+                    w.jobSlot = -1;
+                }
+                sl.workerId = -1;
+            }
+        }
+        assertEquals(0, empty.councilClerks(), "the hall is empty");
+        empty.runDays(1);
+        assertEquals(0, empty.councilDecisions, "no clerk, no orders");
+        assertTrue(empty.councilNoClerkDays >= 1, "the day counts as a day without a council: " + empty.councilNoClerkDays);
+        assertEquals(-1, empty.councilHeadId);
+        assertEquals(0, publicSites(empty), "nothing was started without a clerk");
+        empty.checkInvariants();
     }
 
     // ------------------------------------------------------------------
