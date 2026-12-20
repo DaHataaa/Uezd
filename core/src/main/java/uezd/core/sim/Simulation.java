@@ -138,6 +138,10 @@ public final class Simulation {
     private final double[] councilPetitions = new double[5];
     /** Fresh petitions filed today (before ageing), same order. */
     private final double[] councilPetitionsToday = new double[5];
+    /** Couples that started their own household (vacant house or a newly built one). */
+    public long couplesFormed = 0;
+    /** Engaged partners of houses under construction: planner agent id → partner agent id (see pairingStep). */
+    private final java.util.HashMap<Integer, Integer> engagedPartner = new java.util.HashMap<>();
     /** Strolls started by residents (idle time spent at the square or under a tree). */
     public long strolls = 0;
     /** Random multiplier of the harvest for the current year (see nature.harvestShockSd). */
@@ -154,13 +158,6 @@ public final class Simulation {
 
     // --- rule coefficients (structure of the formulas; the tunable weights live in Params)
     // blame attribution: how strongly each trait or belief feeds its channel (bases are in social.blame*Base)
-    private static final double BLAME_GOV_LOW_TRUST = 0.5;
-    private static final double BLAME_GOV_KNOWLEDGE = 0.2;
-    private static final double BLAME_GOV_INDEPENDENCE = 0.2;
-    private static final double BLAME_RICH_EQUALITY = 0.5;
-    private static final double BLAME_OUTSIDERS_TRADITION = 0.4;
-    private static final double BLAME_SELF_SUGGESTIBILITY = 0.3;
-    private static final double BLAME_SELF_TRUST = 0.2;
     // utility bonuses for special circumstances in decide()
     private static final double REGISTER_UNEMPLOYED_BONUS = 40.0; // a jobless adult is eager to get registered
     private static final double HEAL_LOW_HEALTH = 50.0;          // below this health a sick person is extra eager to heal
@@ -340,7 +337,8 @@ public final class Simulation {
             int children = pickChildCount(couple);
             for (int c = 0; c < children; c++) {
                 Agent model = (secondAdult != null && rng.chance(0.5)) ? secondAdult : firstAdult;
-                spawnChildFromModel(hh, hx, hy, model, rng.range(0.0, 17.9));
+                Agent otherParent = secondAdult == null ? null : (model == secondAdult ? firstAdult : secondAdult);
+                spawnChildFromModel(hh, hx, hy, model, otherParent, rng.range(0.0, 17.9));
             }
         }
 
@@ -834,11 +832,12 @@ public final class Simulation {
         return a;
     }
 
-    private Agent spawnChildFromModel(Household hh, double hx, double hy, Agent model, double age) {
+    private Agent spawnChildFromModel(Household hh, double hx, double hy, Agent model, Agent otherParent, double age) {
         boolean male = rng.chance(0.5);
         Agent a = newAgent(male, age);
         a.householdId = hh.id;
         a.parentId = model.id;
+        if (otherParent != null) a.secondParentId = otherParent.id;
         a.x = hx;
         a.y = hy;
         a.prevX = hx;
@@ -2272,13 +2271,13 @@ public final class Simulation {
     private void updateBlame(Agent a) {
         var s = p.social;
         double wGov = s.blameGovBase
-                + (100.0 - a.trust) / 100.0 * BLAME_GOV_LOW_TRUST
-                + (a.knowledge / 100.0) * BLAME_GOV_KNOWLEDGE
-                + (1.0 - a.suggestibility) * BLAME_GOV_INDEPENDENCE;
-        double wRich = s.blameRichBase + Math.max(0.0, a.eqAxis) * BLAME_RICH_EQUALITY;
-        double wOutsiders = s.blameOutsidersBase + Math.max(0.0, a.tradAxis) * BLAME_OUTSIDERS_TRADITION;
-        double wSelf = s.blameSelfBase + a.suggestibility * BLAME_SELF_SUGGESTIBILITY
-                + (a.trust / 100.0) * BLAME_SELF_TRUST;
+                + (100.0 - a.trust) / 100.0 * s.blameGovLowTrust
+                + (a.knowledge / 100.0) * s.blameGovKnowledge
+                + (1.0 - a.suggestibility) * s.blameGovIndependence;
+        double wRich = s.blameRichBase + Math.max(0.0, a.eqAxis) * s.blameRichEquality;
+        double wOutsiders = s.blameOutsidersBase + Math.max(0.0, a.tradAxis) * s.blameOutsidersTradition;
+        double wSelf = s.blameSelfBase + a.suggestibility * s.blameSelfSuggestibility
+                + (a.trust / 100.0) * s.blameSelfTrust;
 
         Blame best = Blame.GOVERNMENT;
         double bestW = wGov;
@@ -2375,6 +2374,7 @@ public final class Simulation {
                 }
             }
             if (!anyAlive || hh.homeBuilding < 0 || mother == null || father == null) continue;
+            if (closeKin(mother, father)) continue; // a father, son or brother is never a partner (e.g. a grown daughter living with her father)
             if (children >= pp.maxChildrenPerHousehold) continue;
             if (hh.money < pp.birthMinMoney || hh.food < pp.birthMinFood) continue;
             if (mother.mood() < pp.birthMinMood) continue;
@@ -2389,6 +2389,7 @@ public final class Simulation {
         Agent c = newAgent(male, 0.0);
         c.householdId = hh.id;
         c.parentId = mother.id;
+        c.secondParentId = father.id;
         c.x = hx;
         c.y = hy;
         c.prevX = hx;
@@ -2629,7 +2630,11 @@ public final class Simulation {
                 int moverId = b.plannedAgent;
                 if (moverId >= 0 && moverId < agents.size()) {
                     Agent mover = agents.get(moverId);
-                    if (mover.alive && mover.householdId >= 0 && mover.householdId < households.size()) {
+                    Integer partnerId = engagedPartner.remove(moverId);
+                    if (partnerId != null && partnerId >= 0 && partnerId < agents.size() && mover.alive && agents.get(partnerId).alive) {
+                        // an engaged couple moves into the house together (see pairingStep)
+                        formCouple(mover, agents.get(partnerId), b.id);
+                    } else if (mover.alive && mover.householdId >= 0 && mover.householdId < households.size()) {
                         Household old = households.get(mover.householdId);
                         if (old.members.size() > 1 && old.members.remove(Integer.valueOf(moverId))) {
                             var cp = p.construction;
@@ -2682,6 +2687,203 @@ public final class Simulation {
         return false;
     }
 
+    // =====================================================================
+    // Family formation: couples, their own household and children (the next generation)
+    // =====================================================================
+
+    /** True when a house under construction is already planned for this agent (he/she will move in when it is built). */
+    private boolean isPlannedForHouse(int agentId) {
+        for (int i = 0; i < buildings.size(); i++) {
+            Building b = buildings.get(i);
+            if (b.type == Building.Type.CONSTRUCTION && b.plannedType == Building.Type.HOUSE && b.plannedAgent == agentId) return true;
+        }
+        return false;
+    }
+
+    private int activeHouseSites() {
+        int n = 0;
+        for (int i = 0; i < buildings.size(); i++) {
+            Building b = buildings.get(i);
+            if (b.type == Building.Type.CONSTRUCTION && b.plannedType == Building.Type.HOUSE) n++;
+        }
+        return n;
+    }
+
+    /** True when {@code parent} is the father or the mother of {@code child} (both parents are remembered). */
+    private static boolean isParentOf(Agent parent, Agent child) {
+        return child.parentId == parent.id || child.secondParentId == parent.id;
+    }
+
+    /** True when two agents share at least one parent (siblings). */
+    private static boolean areSiblings(Agent a, Agent b) {
+        return (a.parentId >= 0 && (a.parentId == b.parentId || a.parentId == b.secondParentId))
+                || (a.secondParentId >= 0 && (a.secondParentId == b.parentId || a.secondParentId == b.secondParentId));
+    }
+
+    /** Parents, children and siblings never become partners. */
+    private boolean closeKin(Agent a, Agent b) {
+        return isParentOf(a, b) || isParentOf(b, a) || areSiblings(a, b);
+    }
+
+    /** A household counts as having a partner for this agent if it holds an unrelated adult of the opposite sex. */
+    private boolean hasPartnerAtHome(Agent a) {
+        Household hh = households.get(a.householdId);
+        for (int k = 0; k < hh.members.size(); k++) {
+            Agent b = agents.get(hh.members.get(k));
+            if (!b.alive || b.id == a.id || b.age < p.population.adultAge || b.male == a.male) continue;
+            if (!closeKin(a, b)) return true;
+        }
+        return false;
+    }
+
+    /**
+     * Daily family formation: a single adult (no partner at home, not engaged, no house under construction for them)
+     * may meet a suitable single adult of the opposite sex — the best known and liked one, with a dash of chance.
+     * The couple either moves into a vacant municipal house at once, or the wealthier of the two families pays for
+     * a new log house (the same price and reserve as for a grown child); they move in together when it is finished.
+     * Only adults of fertile age pair (women up to fertileAgeMax, men up to fertileAgeMax + 12), like in births.
+     */
+    private void pairingStep() {
+        var pp = p.population;
+        var cp = p.construction;
+        if (!pp.pairingEnabled || !pp.birthsEnabled) return;
+        engagedPartner.entrySet().removeIf(e -> !agents.get(e.getKey()).alive || !agents.get(e.getValue()).alive);
+        ArrayList<Agent> women = new ArrayList<>(), men = new ArrayList<>();
+        for (int i = 0; i < agents.size(); i++) {
+            Agent a = agents.get(i);
+            if (!a.alive || a.age < pp.adultAge) continue;
+            if (isPlannedForHouse(a.id) || engagedPartner.containsKey(a.id) || engagedPartner.containsValue(a.id)) continue;
+            if (hasPartnerAtHome(a)) continue;
+            if (a.male) {
+                if (a.age <= pp.fertileAgeMax + 12) men.add(a);
+            } else if (a.age <= pp.fertileAgeMax) {
+                women.add(a);
+            }
+        }
+        if (women.isEmpty() || men.isEmpty()) return;
+        shuffle(women);
+        for (int wi = 0; wi < women.size(); wi++) {
+            Agent w = women.get(wi);
+            if (!w.alive || !rng.chance(pp.pairChancePerDay)) continue;
+            Agent best = null;
+            double bestScore = -Double.MAX_VALUE;
+            for (int mi = 0; mi < men.size(); mi++) {
+                Agent m = men.get(mi);
+                if (!m.alive || m.householdId == w.householdId || hasPartnerAtHome(m)) continue;
+                if (m.age < pp.adultAge || m.age > pp.fertileAgeMax + 12) continue;
+                if (engagedPartner.containsKey(m.id) || engagedPartner.containsValue(m.id)) continue;
+                if (closeKin(w, m)) continue;
+                double affinity = w.opinions.getOrDefault(m.id, 0f) + m.opinions.getOrDefault(w.id, 0f);
+                double score = affinity + rng.range(0.0, 25.0);
+                if (score > bestScore) { bestScore = score; best = m; }
+            }
+            if (best != null && tryPair(w, best, cp)) couplesFormed++;
+        }
+    }
+
+    /** Tries to settle a pair: into a vacant house at once, or into a new house paid by the wealthier family. */
+    private boolean tryPair(Agent w, Agent m, Params.ConstructionParams cp) {
+        // 1) a vacant municipal house is ready: the couple moves in at once
+        for (int i = 0; i < buildings.size(); i++) {
+            Building b = buildings.get(i);
+            if (b.type == Building.Type.HOUSE && b.householdId < 0) {
+                formCouple(w, m, b.id);
+                return true;
+            }
+        }
+        // 2) otherwise the wealthier of the two families pays for a new log house
+        if (!cp.enabled) return false;
+        var house = p.kinds.house;
+        if (activeHouseSites() >= house.maxSites) return false;
+        Household hw = households.get(w.householdId), hm = households.get(m.householdId);
+        if (householdHasPendingSite(hw.id) || householdHasPendingSite(hm.id)) return false;
+        Household payer = hw.money >= hm.money ? hw : hm;
+        if (payer.money < house.cost + cp.leaveReserve) return false;
+        payer.money -= house.cost;
+        treasury += house.cost;
+        if (!startConstruction(w.id, Building.Type.HOUSE)) {
+            payer.money += house.cost; // no free lot: refund
+            treasury -= house.cost;
+            return false;
+        }
+        engagedPartner.put(w.id, m.id);
+        return true;
+    }
+
+    /**
+     * Moves both partners out of their old households into a fresh one at the given house. Each brings a share
+     * (construction.leaveShare) of the family money and food, or everything if he/she lived alone.
+     */
+    private void formCouple(Agent w, Agent m, int houseBuildingId) {
+        var cp = p.construction;
+        Household fresh = new Household(households.size());
+        double money = 0, food = 0;
+        Agent[] pair = {w, m};
+        Household[] olds = new Household[2];
+        for (int pI = 0; pI < 2; pI++) {
+            Agent a = pair[pI];
+            Household old = households.get(a.householdId);
+            olds[pI] = old;
+            // who moves with this partner: the partner, his/her under-age children, and — if no adult would stay
+            // in the old home — all other minors too, so no child is ever left alone without a grown-up
+            ArrayList<Integer> movers = new ArrayList<>();
+            movers.add(a.id);
+            for (int k = 0; k < old.members.size(); k++) {
+                int id = old.members.get(k);
+                if (id == a.id) continue;
+                Agent c = agents.get(id);
+                if (c.alive && c.age < p.population.adultAge && isParentOf(a, c)) movers.add(id);
+            }
+            boolean adultLeft = false;
+            for (int k = 0; k < old.members.size(); k++) {
+                int id = old.members.get(k);
+                if (movers.contains(id)) continue;
+                Agent x = agents.get(id);
+                if (x.alive && x.age >= p.population.adultAge) { adultLeft = true; break; }
+            }
+            if (!adultLeft) {
+                for (int k = 0; k < old.members.size(); k++) {
+                    int id = old.members.get(k);
+                    if (movers.contains(id)) continue;
+                    if (agents.get(id).alive) movers.add(id);
+                }
+            }
+            int aliveLeft = 0;
+            for (int k = 0; k < old.members.size(); k++) {
+                Agent x = agents.get(old.members.get(k));
+                if (x.alive && !movers.contains(x.id)) aliveLeft++;
+            }
+            double takeM = aliveLeft == 0 ? old.money : old.money * cp.leaveShare;
+            double takeF = aliveLeft == 0 ? old.food : old.food * cp.leaveShare;
+            old.money -= takeM;
+            old.food -= takeF;
+            money += takeM;
+            food += takeF;
+            for (int id : movers) {
+                old.members.remove(Integer.valueOf(id));
+                Agent x = agents.get(id);
+                x.householdId = fresh.id;
+                fresh.members.add(id);
+                if (x.task.type == TaskType.SLEEP || x.task.type == TaskType.EAT || x.task.type == TaskType.IDLE) {
+                    finishTask(x); // the next decision will use the new home
+                }
+            }
+        }
+        for (Household old : olds) {
+            boolean anyAlive = false;
+            for (int k = 0; k < old.members.size(); k++) if (agents.get(old.members.get(k)).alive) anyAlive = true;
+            if (!anyAlive && old.homeBuilding >= 0 && old.homeBuilding < buildings.size()) {
+                if (buildings.get(old.homeBuilding).householdId == old.id) buildings.get(old.homeBuilding).householdId = -1;
+                old.homeBuilding = -1;
+            }
+        }
+        fresh.homeBuilding = houseBuildingId;
+        fresh.money = money;
+        fresh.food = food;
+        households.add(fresh);
+        buildings.get(houseBuildingId).householdId = fresh.id;
+    }
+
     /**
      * Daily family construction rule: a family that has a grown-up child and enough savings builds a new log house
      * for a separate household; the child moves in when the builders finish.
@@ -2705,6 +2907,7 @@ public final class Simulation {
             for (int k = 0; k < hh.members.size(); k++) {
                 Agent a = agents.get(hh.members.get(k));
                 if (!a.alive || a.age < cp.leaveAge || a.parentId < 0 || a.parentId >= agents.size()) continue;
+                if (isPlannedForHouse(a.id) || engagedPartner.containsKey(a.id) || engagedPartner.containsValue(a.id)) continue;
                 Agent parent = agents.get(a.parentId);
                 if (!parent.alive || parent.householdId != hh.id) continue;
                 if (mover == null || a.age > mover.age) mover = a;
@@ -3245,6 +3448,7 @@ public final class Simulation {
         raiseWagesForVacancies();
         payChildAllowance();
         housingStep();
+        pairingStep();
         constructionStep();
         councilPetitionStep();
         publicWorksStep();
@@ -3696,6 +3900,7 @@ public final class Simulation {
         r.councilNoClerkDays = councilNoClerkDays;
         r.councilMoneyBlockedDays = councilMoneyBlockedDays;
         r.councilPetitionsEnd = last != null ? last.councilPetitions : 0;
+        r.couplesFormed = couplesFormed;
         r.strolls = strolls;
         r.citizensEnd = last.citizens;
         r.schoolKidsEnd = last.schoolKids;

@@ -75,6 +75,8 @@ public final class RunSummary {
     public long councilNoClerkDays;
     public long councilMoneyBlockedDays;
     public double councilPetitionsEnd;
+    /** Couples that started their own household (a vacant house or a newly built one). */
+    public long couplesFormed;
     public long strolls;
     public int citizensEnd;
     public int schoolKidsEnd;
@@ -162,6 +164,7 @@ public final class RunSummary {
         m.put("councilNoClerkDays", councilNoClerkDays);
         m.put("councilMoneyBlockedDays", councilMoneyBlockedDays);
         m.put("councilPetitionsEnd", round(councilPetitionsEnd));
+        m.put("couplesFormed", couplesFormed);
         m.put("strolls", strolls);
         m.put("citizensEnd", citizensEnd);
         m.put("schoolKidsEnd", schoolKidsEnd);

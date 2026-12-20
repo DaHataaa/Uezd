@@ -26,6 +26,18 @@ tasks.register('probe', JavaExec) {
     jvmArgs '-Dfile.encoding=UTF-8'
 }
 
+// generational analysis over a long run (see also uezd.experiments.Generations):
+//   gradlew :experiments:generations -Pargs="--years 20 --seeds 1..3 --out runs/generations.txt --csv runs/generations.csv"
+tasks.register('generations', JavaExec) {
+    group = 'uezd'
+    classpath = sourceSets.main.runtimeClasspath
+    mainClass = 'uezd.experiments.Generations'
+    if (project.hasProperty('args')) {
+        args = project.property('args').toString().trim().split('\\s+').toList()
+    }
+    jvmArgs '-Dfile.encoding=UTF-8'
+}
+
 // one ordinary day of several residents as a readable diary (see also uezd.experiments.Diary):
 //   gradlew :experiments:diary -Pargs="--seed 1 --day 60 --out runs/diary.txt"
 tasks.register('diary', JavaExec) {

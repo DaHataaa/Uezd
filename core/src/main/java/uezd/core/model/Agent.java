@@ -20,6 +20,8 @@ public final class Agent {
     public boolean alive = true;
     /** Parent living in the same household when the agent was born / placed as a child (-1 for founders). */
     public int parentId = -1;
+    /** The other parent when both are known (the model parent in {@link #parentId} stays the first one). */
+    public int secondParentId = -1;
 
     // --- needs, 0..100
     public double satiety = 80;

@@ -319,12 +319,20 @@ public class Params {
         public double overworkEnergyThreshold = 10.0;
         public double evictionGrievance = 20.0;          // one-time grievance when a family loses its home
         public double homelessGrievancePerTick = 0.01;   // slow grievance while sleeping rough
-        // Blame attribution: each of the four addresses gets a base weight; the biases of character and beliefs
-        // (low trust, knowledge, independence, equality, tradition, suggestibility) are part of the rule.
-        public double blameGovBase = 0.35;
-        public double blameRichBase = 0.15;
-        public double blameOutsidersBase = 0.10;
-        public double blameSelfBase = 0.05;
+        // Blame attribution: four addresses compete; each starts from its base weight and is shifted by the
+        // character traits and beliefs that feed it (distrust/knowledge/independence -> government, equality -> the
+        // rich, tradition -> outsiders, suggestibility/trust -> oneself). Bases are close so the shares stay varied.
+        public double blameGovBase = 0.19;
+        public double blameRichBase = 0.26;
+        public double blameOutsidersBase = 0.22;
+        public double blameSelfBase = 0.13;
+        public double blameGovLowTrust = 0.30;
+        public double blameGovKnowledge = 0.10;
+        public double blameGovIndependence = 0.10;
+        public double blameRichEquality = 0.65;
+        public double blameOutsidersTradition = 0.60;
+        public double blameSelfSuggestibility = 0.30;
+        public double blameSelfTrust = 0.22;
     }
 
     public static class PopulationParams {
@@ -352,6 +360,11 @@ public class Params {
         public int fertileAgeMax = 42;
         public double childTraitNoise = 0.08;
         public double childAxisNoise = 0.15;
+        // --- family formation: single grown-up children meet, pair and start their own household
+        /** Single adults of the opposite sex pair up, move into a vacant house or build a new one, and have children. */
+        public boolean pairingEnabled = true;
+        /** Daily chance for a single adult woman (18..fertileAgeMax) to find a partner among the single men. */
+        public double pairChancePerDay = 0.02;
     }
 
     public static class HealthParams {

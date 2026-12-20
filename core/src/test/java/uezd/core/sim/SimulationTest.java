@@ -932,6 +932,138 @@ class SimulationTest {
     }
 
     // ------------------------------------------------------------------
+    // Generations: children grow up, pair up and have children of their own
+    // ------------------------------------------------------------------
+
+    /** Generation depth of every agent: 0 = founders (no parent in the simulation), children = parent + 1. */
+    private static int[] generationsOf(Simulation sim) {
+        int[] gen = new int[sim.agents.size()];
+        java.util.Arrays.fill(gen, -1);
+        for (int i = 0; i < gen.length; i++) genOf(sim, i, gen);
+        return gen;
+    }
+
+    private static int genOf(Simulation sim, int id, int[] gen) {
+        if (gen[id] >= 0) return gen[id];
+        Agent a = sim.agents.get(id);
+        int g = (a.parentId >= 0 && a.parentId < gen.length && a.parentId != id) ? genOf(sim, a.parentId, gen) + 1 : 0;
+        gen[id] = g;
+        return g;
+    }
+
+    @Test
+    void generationsTurnOverThroughCouples() {
+        String[] fast = {
+                "population.pairChancePerDay=0.35", "population.birthChancePerDay=0.03",
+                "population.childTraitNoise=0.05", "fiscal.childAllowancePerDay=25.0",
+                "fiscal.taxRate=0.2"
+        };
+        int fourYears = 4 * new Params().sim.daysPerYear;
+        Simulation sim = new Simulation(params(fast), 1);
+        sim.runDays(fourYears);
+        assertTrue(sim.couplesFormed >= 10, "grown-up children pair up and start families: " + sim.couplesFormed);
+        int[] gen = generationsOf(sim);
+        int maxG = 0, aliveGen2 = 0;
+        boolean grandchildWithLivingParent = false;
+        for (Agent a : sim.agents) {
+            maxG = Math.max(maxG, gen[a.id]);
+            if (!a.alive) continue;
+            if (gen[a.id] >= 2) {
+                aliveGen2++;
+                if (a.parentId >= 0 && sim.agents.get(a.parentId).alive) grandchildWithLivingParent = true;
+            }
+        }
+        assertTrue(maxG >= 2, "grandchildren of the founders are born: max generation " + maxG);
+        assertTrue(aliveGen2 >= 5, "several grandchildren are alive: " + aliveGen2);
+        assertTrue(grandchildWithLivingParent, "a grandchild has a living parent who was born in this simulation");
+        // traits are inherited (they do not change during life): children sit near their parents' traits
+        int kids = 0;
+        double dev = 0;
+        for (Agent a : sim.agents) {
+            if (a.parentId < 0 || a.parentId >= sim.agents.size()) continue;
+            Agent par = sim.agents.get(a.parentId);
+            kids++;
+            dev += Math.abs(a.intellect - par.intellect) + Math.abs(a.will - par.will) + Math.abs(a.sociability - par.sociability);
+        }
+        assertTrue(kids >= 20, "many children have a parent in the simulation: " + kids);
+        assertTrue(dev / (3.0 * kids) < 0.2, "traits are inherited from the parents: mean deviation " + (dev / (3.0 * kids)));
+        // children who went to school know much more than the founders started with (founders: ~25),
+        // and the working grown-ups have learned a craft
+        double sumKnowledge = 0, sumCraft = 0;
+        int pupils = 0, workers = 0;
+        for (Agent a : sim.agents) {
+            if (!a.alive || a.parentId < 0) continue;
+            if (a.age >= 6 && a.age < 16) { sumKnowledge += a.knowledge; pupils++; }
+            if (a.age >= 18) { sumCraft += a.craft; workers++; }
+        }
+        assertTrue(pupils >= 10, "children of school age are alive: " + pupils);
+        assertTrue(sumKnowledge / pupils > 50.0, "schooled children know much more than the founders: " + (sumKnowledge / pupils));
+        assertTrue(workers > 0 && sumCraft / workers > 30.0, "grown-up children have learned a craft: " + (sumCraft / Math.max(1, workers)));
+        sim.checkInvariants();
+
+        // without pairing nobody starts a family of their own: no grandchildren appear
+        String[] off = java.util.Arrays.copyOf(fast, fast.length + 1);
+        off[fast.length] = "population.pairingEnabled=false";
+        Simulation single = new Simulation(params(off), 1);
+        single.runDays(fourYears);
+        assertEquals(0, single.couplesFormed);
+        int maxSingle = 0;
+        int[] g2 = generationsOf(single);
+        for (Agent a : single.agents) maxSingle = Math.max(maxSingle, g2[a.id]);
+        assertTrue(maxSingle <= 1, "without pairing the next generation does not have children: max generation " + maxSingle);
+        single.checkInvariants();
+    }
+
+    // ------------------------------------------------------------------
+    // Blame attribution: who is blamed depends on character and beliefs
+    // ------------------------------------------------------------------
+
+    @Test
+    void blameIsSharedAndFollowsBeliefs() {
+        Simulation sim = new Simulation(new Params(), 2);
+        sim.runDays(720);
+        int alive = 0, gov = 0, self = 0;
+        for (Agent a : sim.agents) {
+            if (!a.alive) continue;
+            alive++;
+            if (a.blame == Blame.GOVERNMENT) gov++;
+            if (a.blame == Blame.SELF) self++;
+        }
+        double govShare = gov / (double) alive, selfShare = self / (double) alive;
+        assertTrue(govShare > 0.25 && govShare < 0.85, "a calm town blames the government only in part: " + govShare);
+        assertTrue(selfShare > 0.08, "many residents blame themselves: " + selfShare);
+
+        // egalitarian, unsuggestible and distrustful minds point at the rich; traditionalists point at outsiders
+        for (Agent a : sim.agents) {
+            if (!a.alive) continue;
+            a.eqAxis = 0.8; a.tradAxis = -0.6; a.orderAxis = 0; a.trust = 65; a.knowledge = 15; a.suggestibility = 0.25;
+        }
+        sim.runDays(722);
+        int alive2 = 0, rich = 0;
+        for (Agent a : sim.agents) {
+            if (!a.alive) continue;
+            alive2++;
+            if (a.blame == Blame.RICH) rich++;
+        }
+        assertTrue(rich > alive2 * 0.6, "egalitarians blame the rich: " + rich + " of " + alive2);
+        for (Agent a : sim.agents) {
+            if (!a.alive) continue;
+            a.eqAxis = -0.6; a.tradAxis = 0.8; a.orderAxis = 0; a.trust = 65; a.knowledge = 15; a.suggestibility = 0.25;
+        }
+        sim.runDays(724);
+        int alive3 = 0, outsiders = 0, gov3 = 0;
+        for (Agent a : sim.agents) {
+            if (!a.alive) continue;
+            alive3++;
+            if (a.blame == Blame.OUTSIDERS) outsiders++;
+            if (a.blame == Blame.GOVERNMENT) gov3++;
+        }
+        assertTrue(outsiders > alive3 * 0.6, "traditionalists blame outsiders: " + outsiders + " of " + alive3);
+        assertTrue(gov3 < alive3 * 0.3, "the government is not blamed by everyone any more: " + gov3 + " of " + alive3);
+        sim.checkInvariants();
+    }
+
+    // ------------------------------------------------------------------
     // Param loader
     // ------------------------------------------------------------------
 

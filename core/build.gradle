@@ -13,3 +13,9 @@ dependencies {
 jar {
     archiveBaseName = 'uezd-core'
 }
+
+test {
+    maxHeapSize = '768m'
+    // C1-only JIT keeps native compiler arenas small on memory-tight machines
+    jvmArgs '-XX:TieredStopAtLevel=1'
+}
