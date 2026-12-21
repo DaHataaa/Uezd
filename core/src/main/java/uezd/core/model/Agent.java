@@ -18,6 +18,8 @@ public final class Agent {
     public String name;
     public boolean male;
     public boolean alive = true;
+    /** Husband or wife (set when a couple starts its own household); -1 while single. */
+    public int spouseId = -1;
     /** Parent living in the same household when the agent was born / placed as a child (-1 for founders). */
     public int parentId = -1;
     /** The other parent when both are known (the model parent in {@link #parentId} stays the first one). */

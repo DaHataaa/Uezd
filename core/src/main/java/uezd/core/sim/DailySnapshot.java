@@ -116,6 +116,16 @@ public final class DailySnapshot {
     public double privateSubsidies;
     public int pavedCells;
     public int districts;
+    /** Today's income tax rate (0..1) and whether the town lives under austerity. */
+    public double taxRate;
+    public boolean sekvestr;
+    /** Share of adult friendships (ties) that connect members of different societies (0..1). */
+    public double crossTieShare;
+    public long riots;
+    public long concessions;
+    public long suppressedRiots;
+    public long civilWarDays;
+    public long splitDays;
 
     // running price range
     public double priceMin;

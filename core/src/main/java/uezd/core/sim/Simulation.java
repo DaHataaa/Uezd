@@ -96,13 +96,38 @@ public final class Simulation {
     public double unpaidWages = 0;
     /** Town treasury: collects taxes and settles the municipal sector; pays child allowance. */
     public double treasury;
-    /** Income tax actually charged today (the council adjusts it daily when fiscal.autoTax is on). */
+    /** Income tax actually charged today (the player sets it from the Uprava deck; fiscal.autoTax adjusts it too). */
     public double effectiveTaxRate;
+    /** Automatic tax adjustment is on (the town balances its budget by itself); the player may toggle it. */
+    public boolean autoTaxEnabled;
+    /** Austerity: allowances and public wages are cut while the treasury is deep in debt. */
+    public boolean sekvestr = false;
+    public long sekvestrDays = 0;
+    // --- life: friendship, weddings, festivals, newcomers, the player's bread dole
+    /** Friendly gifts given by neighbours to a family in need. */
+    public long friendGifts = 0;
+    public double friendGiftMoney = 0;
+    /** Share of friendships (ties) that connect members of different societies (0..1). */
+    public double crossTieShare = 0;
+    public long weddings = 0;
+    public double weddingGifts = 0;
+    public long festivalsHeld = 0;
+    public int lastFestivalDay = -1;
+    /** Newcomer families that settled in the town and people who came with them. */
+    public long newcomerFamilies = 0;
+    public long newcomers = 0;
+    /** Money and food brought into the town by newcomer families (counted in the invariants). */
+    public double newcomerMoney = 0;
+    public double newcomerFood = 0;
+    /** Bread doles paid by the player from the Uprava deck (and the day of the last one). */
+    public long manualDoles = 0;
+    public int lastManualDoleDay = -1000;
     public double taxesCollected = 0;
     public double allowancePaid = 0;
     /** Money the treasury paid outside the town for public works (materials and contractors): leaves the local economy. */
     public double worksSpent = 0;
     public double housingTaxCollected = 0;
+    public double wealthTaxCollected = 0;
     public double spoiledFood = 0;
     public long evictions = 0;
     public long registrations = 0;
@@ -261,6 +286,7 @@ public final class Simulation {
         this.rng = new Rng(seed);
         this.autoBuild = p.town.autoBuild;
         this.effectiveTaxRate = p.fiscal.taxRate;
+        this.autoTaxEnabled = p.fiscal.autoTax;
         this.ticksPerDay = p.sim.ticksPerDay;
         this.ticksPerHour = ticksPerDay / 24;
         this.ticksPerYear = ticksPerDay * p.sim.daysPerYear;
@@ -1910,12 +1936,19 @@ public final class Simulation {
     }
 
     private void payWage(Org org, Agent a, double amount) {
-        // Wages are always paid in full: income tax goes to the treasury, the rest to the household.
+        // Wages are paid in full: income tax goes to the treasury, the rest to the household.
         // A negative organization balance is settled with the treasury at the end of the day.
-        double tax = amount * effectiveTaxRate;
+        // In austerity (sekvestr) public servants (teachers, clerks, doctors, builders) get only a part of their pay.
+        double paid = amount;
+        if (sekvestr && org.ownerHouseholdId == Org.STATE_OWNER
+                && (org.type == Org.Type.SCHOOL || org.type == Org.Type.ADMIN || org.type == Org.Type.HEALER
+                || org.type == Org.Type.BUILDER)) {
+            paid = amount * p.fiscal.sekvestrWageFactor;
+        }
+        double tax = paid * effectiveTaxRate;
         Household hh = households.get(a.householdId);
-        org.cash -= amount;
-        hh.money += amount - tax;
+        org.cash -= paid;
+        hh.money += paid - tax;
         treasury += tax;
         taxesCollected += tax;
     }
@@ -2652,6 +2685,25 @@ public final class Simulation {
             double dist = Math.sqrt((e1 - e2) * (e1 - e2) + (t1 - t2) * (t1 - t2) + 0.5 * (o1 - o2) * (o1 - o2));
             gain = sp.tensionPolarization * 4.0 * p1 * p2 * clamp01(dist / 0.5);
         }
+        // friendships that cross the line of societies hold the town together: the more cross ties, the slower
+        // the tension grows (dampened by society.crossTieDamp of the gain)
+        int tiesAll = 0, tiesCross = 0;
+        if (p.social.crossTieDamp > 0) {
+            for (int i = 0; i < agents.size(); i++) {
+                Agent a = agents.get(i);
+                if (!a.alive || a.age < p.population.adultAge || a.faction == Faction.NONE || a.opinions.isEmpty()) continue;
+                for (var e : a.opinions.entrySet()) {
+                    int bid = e.getKey();
+                    if (bid <= a.id || bid >= agents.size() || e.getValue() < p.social.tieThreshold) continue;
+                    Agent b = agents.get(bid);
+                    if (!b.alive || b.age < p.population.adultAge || b.faction == Faction.NONE) continue;
+                    tiesAll++;
+                    if (a.faction != b.faction) tiesCross++;
+                }
+            }
+        }
+        crossTieShare = tiesAll > 0 ? tiesCross / (double) tiesAll : 0;
+        gain *= 1.0 - Math.max(0.0, Math.min(1.0, p.social.crossTieDamp)) * crossTieShare;
         factionTension = clamp(factionTension * (1.0 - sp.tensionDecayPerDay) + gain, 0.0, 100.0);
         if (civilWar) factionTension = Math.max(0.0, factionTension - sp.warExhaustionPerDay); // war weariness
         if (factionTension >= sp.splitThreshold) {
@@ -2689,6 +2741,178 @@ public final class Simulation {
         }
         if (fitMarket >= best) f = Faction.MARKET;
         return f;
+    }
+
+    // =====================================================================
+    // Friendship, loneliness, weddings, festivals, newcomers: the warm side of life
+    // =====================================================================
+
+    /** True when the agent has at least one living friend (opinion at least social.tieThreshold). */
+    public boolean hasFriend(Agent a) {
+        if (a.opinions.isEmpty()) return false;
+        for (var e : a.opinions.entrySet()) {
+            if (e.getValue() < p.social.tieThreshold) continue;
+            int id = e.getKey();
+            if (id >= 0 && id < agents.size() && agents.get(id).alive) return true;
+        }
+        return false;
+    }
+
+    /**
+     * Daily friendship step. A lonely adult (no friends at all) feels it a little. Friends help each other in
+     * trouble: a family without food and money receives a small gift from a friend's family that can afford it
+     * (at most friendship.friendGiftMaxPerDay gifts a day, no gift to the same family more often than every
+     * friendGiftCooldownDays days). The receivers are grateful: their opinion of the friend grows.
+     */
+    private void friendshipStep() {
+        var s = p.social;
+        if (s.lonelyGrievancePerDay > 0) {
+            for (int i = 0; i < agents.size(); i++) {
+                Agent a = agents.get(i);
+                if (a.alive && a.age >= p.population.adultAge && !hasFriend(a)) addGrievance(a, s.lonelyGrievancePerDay);
+            }
+        }
+        if (!s.friendshipEnabled || s.friendGift <= 0 || s.friendGiftMaxPerDay <= 0) return;
+        int day = currentDay();
+        int gifts = 0;
+        for (int h = 0; h < households.size() && gifts < s.friendGiftMaxPerDay; h++) {
+            Household hh = households.get(h);
+            if (hh.homeBuilding < 0 || hh.food >= 1.0 || hh.money >= p.market.foodPriceStart * 2.0) continue;
+            if (day - hh.lastGiftDay < Math.max(1, s.friendGiftCooldownDays)) continue;
+            if (!anyAlive(hh)) continue;
+            Agent bestFriend = null;
+            Household bestHh = null;
+            float bestOp = (float) s.tieThreshold;
+            for (int k = 0; k < hh.members.size(); k++) {
+                Agent a = agents.get(hh.members.get(k));
+                if (!a.alive || a.opinions.isEmpty()) continue;
+                for (var e : a.opinions.entrySet()) {
+                    float op = e.getValue();
+                    if (op < bestOp) continue;
+                    int fid = e.getKey();
+                    if (fid < 0 || fid >= agents.size()) continue;
+                    Agent f = agents.get(fid);
+                    if (!f.alive || f.householdId == hh.id) continue;
+                    Household fh = households.get(f.householdId);
+                    if (fh.homeBuilding < 0 || fh.money < Math.max(40.0, s.friendGift * 3.0) || fh.food < 1.0) continue;
+                    bestOp = op;
+                    bestFriend = f;
+                    bestHh = fh;
+                }
+            }
+            if (bestFriend == null) continue;
+            double gift = Math.min(s.friendGift, bestHh.money - 20.0);
+            if (gift <= 0) continue;
+            bestHh.money -= gift;
+            hh.money += gift;
+            hh.lastGiftDay = day;
+            friendGifts++;
+            friendGiftMoney += gift;
+            for (int k = 0; k < hh.members.size(); k++) {
+                Agent a = agents.get(hh.members.get(k));
+                if (a.alive) a.opinions.merge(bestFriend.id, 6f, Float::sum);
+            }
+            gifts++;
+        }
+    }
+
+    /** True on the days of town festivals (social.festivalDays, day-of-year indices). */
+    public boolean isFestivalToday() {
+        var s = p.social;
+        if (!s.festivalsEnabled || s.festivalDays == null) return false;
+        int doy = dayOfYear();
+        for (int d : s.festivalDays) if (d == doy) return true;
+        return false;
+    }
+
+    /** Festivals: all residents get grievance relief and a little trust; the day is remembered (festivalsHeld). */
+    private void festivalStep() {
+        if (!isFestivalToday()) return;
+        var s = p.social;
+        festivalsHeld++;
+        lastFestivalDay = currentDay();
+        for (int i = 0; i < agents.size(); i++) {
+            Agent a = agents.get(i);
+            if (!a.alive) continue;
+            a.grievance = Math.max(0.0, a.grievance - s.festivalGrievanceRelief);
+            a.trust = clamp(a.trust + s.festivalTrustGain, 0.0, 100.0);
+        }
+    }
+
+    /**
+     * Newcomers from outside: once a year, if the town is calm (unrest below migrationMaxUnrest) and well fed
+     * (mean satiety above migrationMinSatiety) and a municipal house stands vacant, a family from outside may
+     * settle in it with a migrationChancePerYear chance: a grown-up (sometimes a couple, sometimes with a child)
+     * with their own convictions, some money and food. They are not registered citizens: they must go to the
+     * town hall first, and they look for work like everybody else.
+     */
+    private void migrationStep() {
+        var pp = p.population;
+        if (!pp.migrationEnabled || !pp.birthsEnabled) return;
+        if (unrest > pp.migrationMaxUnrest) return;
+        double sat = 0;
+        int pop = 0;
+        for (int i = 0; i < agents.size(); i++) {
+            Agent a = agents.get(i);
+            if (a.alive) { sat += a.satiety; pop++; }
+        }
+        if (pop == 0 || sat / pop < pp.migrationMinSatiety) return;
+        int houseIdx = findVacantHouse();
+        if (houseIdx < 0) return;
+        if (!rng.chance(pp.migrationChancePerYear)) return;
+        Building house = buildings.get(houseIdx);
+        Household hh = new Household(households.size());
+        households.add(hh);
+        hh.homeBuilding = house.id;
+        house.householdId = hh.id;
+        hh.money = rng.range(70.0, 140.0);
+        newcomerMoney += hh.money;
+        hh.food = 3.0;
+        newcomerFood += hh.food;
+        double hx = house.centerX(), hy = house.centerY();
+        boolean couple = rng.chance(0.7);
+        Agent first = spawnNewcomer(hh, hx, hy, rng.chance(0.5));
+        int n = 1;
+        if (couple) {
+            Agent second = spawnNewcomer(hh, hx, hy, !first.male);
+            n++;
+            if (rng.chance(0.3)) {
+                spawnChildFromModel(hh, hx, hy, first, second, rng.range(2.0, 12.0));
+                n++;
+            }
+        }
+        newcomerFamilies++;
+        newcomers += n;
+    }
+
+    private Agent spawnNewcomer(Household hh, double hx, double hy, boolean male) {
+        Agent a = newAgent(male, rng.range(18.0, 38.0));
+        a.householdId = hh.id;
+        a.citizen = false; // newcomers must register at the town hall
+        a.x = hx;
+        a.y = hy;
+        a.prevX = hx;
+        a.prevY = hy;
+        a.intellect = clamp01(rng.gaussian(0.5, 0.18));
+        a.will = clamp01(rng.gaussian(0.5, 0.18));
+        a.sociability = clamp01(rng.gaussian(0.5, 0.18));
+        a.anxiety = clamp01(rng.gaussian(0.5, 0.18));
+        a.suggestibility = clamp01(rng.gaussian(0.5, 0.18));
+        a.craft = clamp(rng.gaussian(28, 12), 5, 70);
+        a.knowledge = clamp(rng.gaussian(28, 12), 5, 70);
+        a.influence = clamp(rng.gaussian(18, 8), 3, 55);
+        a.eqAxis = clampNeg1To1(rng.gaussian(0, 0.3));
+        a.orderAxis = clampNeg1To1(rng.gaussian(0, 0.3));
+        a.tradAxis = clampNeg1To1(rng.gaussian(0, 0.3));
+        a.coreEq = a.inhEq = a.eqAxis;
+        a.coreOrder = a.inhOrder = a.orderAxis;
+        a.coreTrad = a.inhTrad = a.tradAxis;
+        a.trust = clamp(rng.gaussian(p.social.trustStartMean, p.social.trustStartSd), 5, 95);
+        a.satiety = rng.range(75, 95);
+        a.energy = rng.range(75, 100);
+        a.health = rng.range(85, 100);
+        hh.members.add(a.id);
+        return a;
     }
 
     /** Fit of an agent's core convictions with a society (for diagnostics and tests). */
@@ -2975,6 +3199,12 @@ public final class Simulation {
         if (!a.alive) return;
         a.alive = false;
         deaths++;
+        // the widow or widower is single again
+        if (a.spouseId >= 0 && a.spouseId < agents.size()) {
+            Agent spouse = agents.get(a.spouseId);
+            if (spouse.spouseId == a.id) spouse.spouseId = -1;
+            a.spouseId = -1;
+        }
         if (cause == DeathCause.STARVATION) starvationDeaths++;
         else if (cause == DeathCause.FIGHT) fightDeaths++;
         else if (cause == DeathCause.RIOT) riotDeaths++;
@@ -3135,7 +3365,7 @@ public final class Simulation {
 
     /** State family policy: daily allowance per child, financed by the municipal sector. */
     private void payChildAllowance() {
-        double perChild = p.fiscal.childAllowancePerDay;
+        double perChild = p.fiscal.childAllowancePerDay * (sekvestr ? p.fiscal.sekvestrAllowanceFactor : 1.0);
         if (perChild <= 0 || orgs.isEmpty()) return;
         double total = 0;
         for (Household hh : households) {
@@ -3157,18 +3387,126 @@ public final class Simulation {
     }
 
     /**
-     * Fiscal policy of the council: the income tax creeps up while the treasury is below its target (allowances,
-     * public wages, private firms' drain) and is cut when the treasury is rich (above twice the target).
-     * The starting rate is fiscal.taxRate; with fiscal.autoTax=false the rate stays fixed.
+     * Wealth levy: every evening a family whose savings exceed fiscal.wealthTaxThreshold pays
+     * wealthTaxRatePerYear / daysPerYear of the excess into the treasury. It does not touch wages, so the
+     * working poor feel nothing, while the town shares in the fortunes of its merchants and owners.
+     */
+    private void wealthTaxStep() {
+        var f = p.fiscal;
+        if (!f.wealthTaxEnabled || f.wealthTaxRatePerYear <= 0) return;
+        double daily = f.wealthTaxRatePerYear / p.sim.daysPerYear;
+        for (int h = 0; h < households.size(); h++) {
+            Household hh = households.get(h);
+            if (hh.money <= f.wealthTaxThreshold) continue;
+            double tax = (hh.money - f.wealthTaxThreshold) * daily;
+            if (tax <= 0) continue;
+            hh.money -= tax;
+            treasury += tax;
+            wealthTaxCollected += tax;
+        }
+    }
+
+    /**
+     * Fiscal policy of the town and its government.
+     * 1) Austerity (sekvestr): when the treasury sinks below fiscal.sekvestrDebtLimit, child allowances are cut
+     *    (sekvestrAllowanceFactor) and public servants get only a part of their pay (sekvestrWageFactor) and grow
+     *    aggrieved; the austerity ends when the treasury recovers above sekvestrEndTreasury.
+     * 2) Automatic tax: when autoTaxEnabled (the fiscal.autoTax default, toggled from the Uprava deck), the income
+     *    tax creeps up while the treasury is below its target and is cut when the treasury is rich.
      */
     private void fiscalPolicyStep() {
         var f = p.fiscal;
-        if (!f.autoTax) return;
+        if (!sekvestr && treasury < f.sekvestrDebtLimit) {
+            sekvestr = true;
+        } else if (sekvestr && treasury > f.sekvestrEndTreasury) {
+            sekvestr = false;
+        }
+        if (sekvestr) {
+            sekvestrDays++;
+            for (int i = 0; i < agents.size(); i++) {
+                Agent a = agents.get(i);
+                if (!a.alive || a.jobOrg < 0) continue;
+                Org o = orgs.get(a.jobOrg);
+                if (o.ownerHouseholdId == Org.STATE_OWNER && (o.type == Org.Type.SCHOOL || o.type == Org.Type.ADMIN
+                        || o.type == Org.Type.HEALER || o.type == Org.Type.BUILDER)) {
+                    addGrievance(a, f.sekvestrGrievancePerDay);
+                }
+            }
+        }
+        if (!autoTaxEnabled) return;
         if (treasury < f.taxTreasuryTarget) {
             effectiveTaxRate = Math.min(f.taxMax, effectiveTaxRate + f.taxAdjustPerDay);
         } else if (treasury > f.taxTreasuryTarget * 2.0) {
             effectiveTaxRate = Math.max(f.taxMin, effectiveTaxRate - f.taxAdjustPerDay);
         }
+    }
+
+    // =====================================================================
+    // The player's levers (Uprava deck): tax rate, automatic tax, bread dole
+    // =====================================================================
+
+    /** Today's income tax rate (0..1): the player's setting, drifting with autoTax when it is on. */
+    public double taxRate() {
+        return effectiveTaxRate;
+    }
+
+    /** The player sets the income tax rate; it is kept within sensible limits 0..50%. */
+    public void setTaxRate(double rate) {
+        effectiveTaxRate = clamp(rate, 0.0, 0.5);
+    }
+
+    public void setAutoTax(boolean on) {
+        autoTaxEnabled = on;
+    }
+
+    /** How much the bread dole would cost the treasury right now: 1.5 M for every living resident. */
+    public double breadDoleCost() {
+        int pop = 0;
+        for (int i = 0; i < agents.size(); i++) if (agents.get(i).alive) pop++;
+        return p.unrest.riotDolePerResident * pop;
+    }
+
+    public boolean canDistributeBreadDole() {
+        return currentDay() - lastManualDoleDay >= Math.max(1, p.unrest.manualDoleCooldownDays);
+    }
+
+    /**
+     * The player orders a bread dole from the treasury: every family with living members gets an equal share of
+     * unrest.riotDolePerResident per resident; everyone's grievance falls, trust rises a little and unrest cools.
+     * It works even while an uprising is going on (the council buys peace), but not more often than once a month.
+     */
+    public boolean distributeBreadDole() {
+        if (!canDistributeBreadDole()) return false;
+        var up = p.unrest;
+        int pop = 0, aliveHh = 0;
+        for (int i = 0; i < agents.size(); i++) if (agents.get(i).alive) pop++;
+        for (int h = 0; h < households.size(); h++) {
+            Household hh = households.get(h);
+            for (int k = 0; k < hh.members.size(); k++) {
+                if (agents.get(hh.members.get(k)).alive) { aliveHh++; break; }
+            }
+        }
+        double total = up.riotDolePerResident * pop;
+        if (total <= 0 || aliveHh == 0) return false;
+        treasury -= total;
+        dolePaid += total;
+        double per = total / aliveHh;
+        for (int h = 0; h < households.size(); h++) {
+            Household hh = households.get(h);
+            for (int k = 0; k < hh.members.size(); k++) {
+                if (agents.get(hh.members.get(k)).alive) { hh.money += per; break; }
+            }
+        }
+        for (int i = 0; i < agents.size(); i++) {
+            Agent a = agents.get(i);
+            if (!a.alive) continue;
+            a.grievance = Math.max(0.0, a.grievance - up.manualDoleGrievanceRelief);
+            a.trust = clamp(a.trust + up.manualDoleTrustGain, 0.0, 100.0);
+        }
+        unrest = Math.max(0.0, unrest - up.manualDoleUnrestRelief);
+        manualDoles++;
+        lastManualDoleDay = currentDay();
+        return true;
     }
 
     /** A shop left without a cashier raises the offered wage every day until someone takes the seat. */
@@ -3735,6 +4073,33 @@ public final class Simulation {
         fresh.homeBuilding = houseBuildingId;
         fresh.money = money;
         fresh.food = food;
+        // a wedding: the two become husband and wife; friends of either side bring a small gift to the new family
+        w.spouseId = m.id;
+        m.spouseId = w.id;
+        weddings++;
+        if (p.social.weddingGift > 0 && p.social.weddingMaxGuests > 0) {
+            java.util.HashSet<Integer> visited = new java.util.HashSet<>();
+            int guests = p.social.weddingMaxGuests;
+            Agent[] newlyweds = {w, m};
+            for (int pi = 0; pi < 2 && guests > 0; pi++) {
+                Agent spouse = newlyweds[pi];
+                if (spouse.opinions.isEmpty()) continue;
+                for (var e : spouse.opinions.entrySet()) {
+                    if (guests <= 0) break;
+                    if (e.getValue() < p.social.tieThreshold) continue;
+                    int gid = e.getKey();
+                    if (gid < 0 || gid >= agents.size() || !visited.add(gid)) continue;
+                    Agent g = agents.get(gid);
+                    if (!g.alive || g.householdId < 0 || g.householdId == fresh.id) continue;
+                    Household gh = households.get(g.householdId);
+                    if (gh.money < p.social.weddingGift + 15.0) continue;
+                    gh.money -= p.social.weddingGift;
+                    fresh.money += p.social.weddingGift;
+                    weddingGifts += p.social.weddingGift;
+                    guests--;
+                }
+            }
+        }
         households.add(fresh);
         buildings.get(houseBuildingId).householdId = fresh.id;
     }
@@ -4302,8 +4667,10 @@ public final class Simulation {
         settleOrgs();
         raiseWagesForVacancies();
         payChildAllowance();
+        wealthTaxStep();
         fiscalPolicyStep();
         housingStep();
+        friendshipStep();
         pairingStep();
         constructionStep();
         enterpriseStep();
@@ -4313,12 +4680,16 @@ public final class Simulation {
         applyTreeGrowth();
         applyTownComfort();
         applyWeatherGrievance();
+        festivalStep();
         double ageStep = 1.0 / p.sim.daysPerYear;
         for (int i = 0; i < agents.size(); i++) {
             Agent ag = agents.get(i);
             if (ag.alive) ag.age += ageStep;
         }
-        if (currentDay() % p.sim.daysPerYear == 0) harvestShock = drawHarvestShock();
+        if (currentDay() % p.sim.daysPerYear == 0) {
+            harvestShock = drawHarvestShock();
+            migrationStep();
+        }
         healthStep();
         if (p.population.birthsEnabled) birthsStep();
         mortalityStep();
@@ -4356,6 +4727,7 @@ public final class Simulation {
 
     /** One point per day for every resident, family and organisation — the data behind the cards' history charts. */
     private void recordObjectHistory() {
+        if (!p.sim.recordObjectHistory) return;
         for (int i = 0; i < agents.size(); i++) {
             Agent a = agents.get(i);
             if (!a.alive) continue;
@@ -4568,6 +4940,14 @@ public final class Simulation {
         s.privateSubsidies = privateSubsidies;
         s.pavedCells = (int) roadsPaved;
         s.districts = (int) districtsFounded;
+        s.taxRate = effectiveTaxRate;
+        s.sekvestr = sekvestr;
+        s.crossTieShare = crossTieShare;
+        s.riots = riots;
+        s.concessions = concessions;
+        s.suppressedRiots = suppressedRiots;
+        s.civilWarDays = civilWarDays;
+        s.splitDays = splitDays;
 
         s.avgQueue = dayQueueSamples > 0 ? dayQueueSum / dayQueueSamples : 0;
         s.maxQueue = dayQueueMax;
@@ -4609,8 +4989,8 @@ public final class Simulation {
         for (Household hh : households) money += hh.money;
         for (Org org : orgs) money += org.cash;
         money += treasury;
-        // public works and paved roads are paid outside the town for materials and contractors
-        double expectedMoney = initialMoney - worksSpent - roadsSpent;
+        // public works and paved roads are paid outside the town for materials and contractors; newcomers bring money in
+        double expectedMoney = initialMoney + newcomerMoney - worksSpent - roadsSpent;
         // 1e-5 relative: floating-point rounding of millions of payments stays far below this even over centuries
         if (Math.abs(money - expectedMoney) > 1e-5 * Math.max(1.0, Math.abs(expectedMoney))) {
             throw new IllegalStateException("Money invariant broken at tick " + tick + ": " + money + " vs " + expectedMoney);
@@ -4618,7 +4998,7 @@ public final class Simulation {
         double food = 0;
         for (Household hh : households) food += hh.food;
         for (Org org : orgs) food += org.stock;
-        double expectedFood = initialFood + producedFood - consumedFood - spoiledFood;
+        double expectedFood = initialFood + newcomerFood + producedFood - consumedFood - spoiledFood;
         if (Math.abs(food - expectedFood) > 1e-5 * Math.max(1.0, Math.abs(expectedFood))) {
             throw new IllegalStateException("Food invariant broken at tick " + tick + ": " + food + " vs " + expectedFood);
         }
@@ -4768,6 +5148,7 @@ public final class Simulation {
         r.taxes = last.taxes;
         r.allowance = last.allowance;
         r.housingTax = last.housingTax;
+        r.wealthTax = wealthTaxCollected;
         r.homelessEnd = last.homeless;
         r.evictions = evictions;
         r.sickEnd = last.sick;
@@ -4831,6 +5212,17 @@ public final class Simulation {
         r.roadsSpent = roadsSpent;
         r.districtsFounded = districtsFounded;
         r.pavedCellsEnd = last.pavedCells;
+        r.sekvestrEnd = sekvestr;
+        r.sekvestrDays = sekvestrDays;
+        r.manualDoles = manualDoles;
+        r.friendGifts = friendGifts;
+        r.friendGiftMoney = friendGiftMoney;
+        r.crossTieShareEnd = crossTieShare;
+        r.weddings = weddings;
+        r.weddingGifts = weddingGifts;
+        r.festivals = festivalsHeld;
+        r.newcomers = newcomers;
+        r.newcomerFamilies = newcomerFamilies;
         r.ending = classifyEnding();
         return r;
     }

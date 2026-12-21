@@ -56,6 +56,7 @@ public final class Generations {
             }
         }
         Params base = ParamLoader.load(null, sets);
+        base.sim.recordObjectHistory = false; // the generational report needs no per-object daily charts
         int ticksPerDay = base.sim.ticksPerDay;
         int daysPerYear = base.sim.daysPerYear;
 

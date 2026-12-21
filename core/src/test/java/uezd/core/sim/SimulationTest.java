@@ -552,7 +552,7 @@ class SimulationTest {
         Params p = params("fiscal.treasuryInitial=5000", "fiscal.treasuryReserve=200",
                 "kinds.shop.workHours=8", "kinds.school.workHours=10", "kinds.hospital.workHours=12",
                 "kinds.lamp.workHours=1", "kinds.tree.workHours=1", "town.maxSites=3",
-                "town.treeMatureDays=10");
+                "town.treeMatureDays=10", "enterprise.enabled=false");
         Simulation sim = new Simulation(p, 1);
         assertEquals(2, sim.shopIds.length);
         assertEquals(1, sim.schoolIds.length);
@@ -1269,6 +1269,250 @@ class SimulationTest {
         for (Agent a : doomed.agents) if (a.alive) alive++;
         assertEquals(0, alive, "nobody survives a famine");
         assertEquals(Ending.EXTINCTION, doomed.summary().ending);
+    }
+
+    // ------------------------------------------------------------------
+    // Playable levers and the warm side of life: tax, dole, austerity, weddings, friends, festivals, newcomers
+    // ------------------------------------------------------------------
+
+    @Test
+    void playerSetsTaxAndPaysBreadDole() {
+        Simulation sim = new Simulation(params("enterprise.enabled=false"), 1);
+        sim.runDays(2);
+        assertEquals(0.27, sim.taxRate(), 1e-9, "the starting tax is the parameter's rate");
+        sim.setTaxRate(0.40);
+        assertEquals(0.40, sim.taxRate(), 1e-9);
+        sim.setTaxRate(2.0);
+        assertEquals(0.50, sim.taxRate(), 1e-9, "the rate is capped at sensible limits");
+        sim.setTaxRate(-1.0);
+        assertEquals(0.0, sim.taxRate(), 1e-9);
+        // a higher rate brings the treasury more wage tax than a lower one
+        Simulation low = new Simulation(params("enterprise.enabled=false"), 1);
+        low.runDays(1);
+        low.setTaxRate(0.10);
+        low.runDays(5);
+        sim.setTaxRate(0.45);
+        sim.runDays(5);
+        double lowTax = low.taxesCollected, highTax = sim.taxesCollected;
+        assertTrue(highTax > lowTax + 20.0, "higher tax brings more revenue: " + lowTax + " vs " + highTax);
+        // auto tax: when switched on the rate creeps up toward the target, when off it stays put
+        Params auto = params("fiscal.autoTax=true", "fiscal.taxAdjustPerDay=0.01", "fiscal.taxTreasuryTarget=1000000.0",
+                "fiscal.taxMin=0.05", "fiscal.taxMax=0.45");
+        Simulation creeping = new Simulation(auto, 1);
+        creeping.runDays(3);
+        assertTrue(creeping.taxRate() > 0.27 + 0.02, "auto tax raises the rate: " + creeping.taxRate());
+        double before = creeping.taxRate();
+        creeping.setAutoTax(false);
+        creeping.runDays(3);
+        assertEquals(before, creeping.taxRate(), 1e-9, "with auto tax off the rate stays where it was");
+
+        // bread dole: the player pays every family a share from the treasury; grievance, distrust and unrest fall
+        Simulation town = new Simulation(params("enterprise.enabled=false", "unrest.manualDoleCooldownDays=10"), 1);
+        town.runDays(2);
+        for (Agent a : town.agents) {
+            if (!a.alive) continue;
+            a.grievance = 60;
+            a.trust = 30;
+        }
+        town.unrest = 70;
+        double cost = town.breadDoleCost();
+        double treasuryBefore = town.treasury, hhBefore = 0, hhAfter = 0;
+        for (Household hh : town.households) hhBefore += hh.money;
+        assertTrue(town.canDistributeBreadDole());
+        assertTrue(town.distributeBreadDole(), "the town pays the dole");
+        for (Household hh : town.households) hhAfter += hh.money;
+        assertEquals(treasuryBefore - cost, town.treasury, 1e-6, "the dole is paid by the treasury");
+        assertEquals(town.dolePaid, cost, 1e-6);
+        assertEquals(1, town.manualDoles);
+        assertTrue(hhAfter > hhBefore + cost * 0.5, "the families receive the bread money");
+        assertTrue(town.unrest <= 70 - 20 + 1e-9, "unrest cools after the dole: " + town.unrest);
+        for (Agent a : town.agents) {
+            if (a.alive && a.grievance > 0) {
+                assertTrue(a.grievance <= 60 - 10 + 1e-6, "grievance is eased: " + a.grievance);
+                break;
+            }
+        }
+        assertFalse(town.canDistributeBreadDole(), "the dole has a cooldown");
+        assertFalse(town.distributeBreadDole(), "no second dole during the cooldown");
+        town.runDays(11);
+        assertTrue(town.canDistributeBreadDole(), "after the cooldown the dole is possible again");
+        town.checkInvariants();
+    }
+
+    @Test
+    void austerityCutsAllowancesWhenTheTreasuryIsDeepInDebt() {
+        String[] common = {"enterprise.enabled=false", "fiscal.taxRate=0.0", "fiscal.autoTax=false", "fiscal.treasuryInitial=-500.0",
+                "fiscal.childAllowancePerDay=20.0", "fiscal.treasuryReserve=-1000000.0"};
+        String[] austerity = java.util.Arrays.copyOf(common, common.length + 2);
+        austerity[common.length] = "fiscal.sekvestrDebtLimit=-100.0";
+        austerity[common.length + 1] = "fiscal.sekvestrEndTreasury=-50.0";
+        Simulation sim = new Simulation(params(austerity), 1);
+        sim.runDays(10);
+        assertTrue(sim.sekvestr, "deep debt brings austerity");
+        assertTrue(sim.sekvestrDays >= 8, "austerity days are counted: " + sim.sekvestrDays);
+        Simulation normal = new Simulation(params(common), 1);
+        normal.runDays(10);
+        assertFalse(normal.sekvestr);
+        assertEquals(0, normal.sekvestrDays);
+        assertTrue(normal.allowancePaid > 200.0, "allowances are paid normally: " + normal.allowancePaid);
+        double ratio = sim.allowancePaid / normal.allowancePaid;
+        assertEquals(0.75, ratio, 0.06, "austerity cuts child allowances by a quarter");
+        assertTrue(sim.summary().sekvestrEnd);
+        assertTrue(sim.summary().sekvestrDays >= 8);
+    }
+
+    @Test
+    void weddingsMakeSpousesAndFriendsBringGifts() {
+        Params p = params("population.pairChancePerDay=0.6", "population.birthChancePerDay=0.0", "population.birthsEnabled=true",
+                "social.tieThreshold=0.5", "social.weddingGift=3.0", "social.weddingMaxGuests=12", "enterprise.enabled=false",
+                "population.initialHouseholds=40", "world.mapSize=48");
+        Simulation sim = new Simulation(p, 3);
+        sim.runDays(90);
+        assertTrue(sim.weddings >= 5, "grown-up single people marry: " + sim.weddings);
+        int married = 0;
+        for (Agent a : sim.agents) {
+            if (!a.alive || a.spouseId < 0) continue;
+            Agent sp = sim.agents.get(a.spouseId);
+            assertTrue(sp.alive, "the spouse is alive");
+            assertEquals(a.id, sp.spouseId, "marriage is mutual");
+            assertEquals(a.householdId, sp.householdId, "spouses live together");
+            married++;
+        }
+        assertTrue(married >= 10, "several spouses are alive: " + married);
+        assertTrue(sim.weddingGifts > 0, "friends bring wedding gifts: " + sim.weddingGifts);
+        sim.checkInvariants();
+    }
+
+    @Test
+    void friendsHelpEachOtherAndCrossTiesDampenTension() {
+        Params p = params("enterprise.enabled=false", "social.friendGiftMaxPerDay=10", "social.friendGift=8.0",
+                "social.friendGiftCooldownDays=1", "social.tieThreshold=0.5", "social.lonelyGrievancePerDay=0.5",
+                "social.talkChancePerAgent=1.0", "social.talkEveryTicks=1", "population.birthsEnabled=false",
+                "fiscal.childAllowancePerDay=0.0",
+                "kinds.farm.wagePerHour=0.0", "kinds.shop.wagePerHour=0.0", "kinds.school.wagePerHour=0.0",
+                "kinds.hall.wagePerHour=0.0", "kinds.hospital.wagePerHour=0.0", "kinds.builders.wagePerHour=0.0");
+        Simulation sim = new Simulation(p, 1);
+        sim.runDays(1); // everyone talks to everyone: friendships appear and the societies take shape
+        assertTrue(sim.crossTieShare > 0.0, "friendships connect people from different societies: " + sim.crossTieShare);
+        // a family of grown-ups without children (no allowances, no wages: they cannot earn) and a wealthy family
+        Household poor = null, rich = null;
+        for (Household hh : sim.households) {
+            boolean alive = false, kids = false;
+            for (int id : hh.members) {
+                Agent a = sim.agents.get(id);
+                if (!a.alive) continue;
+                alive = true;
+                if (a.age < 18) kids = true;
+            }
+            if (!alive || hh.homeBuilding < 0) continue;
+            if (poor == null && !kids) { poor = hh; continue; }
+            if (hh != poor && hh.money >= 80.0 && hh.food >= 1.0) { rich = hh; break; }
+        }
+        assertNotNull(poor);
+        assertNotNull(rich);
+        Agent poorAdult = null;
+        for (int id : poor.members) {
+            Agent a = sim.agents.get(id);
+            if (a.alive && a.age >= 18) { poorAdult = a; break; }
+        }
+        assertNotNull(poorAdult);
+        Agent friend = null;
+        for (int id : rich.members) {
+            Agent m = sim.agents.get(id);
+            if (m.alive && m.age >= 18) { friend = m; break; }
+        }
+        assertNotNull(friend);
+        // the two families are friends: a mutual tie between the poor adult and the rich family's adult
+        poorAdult.opinions.put(friend.id, 60f);
+        friend.opinions.put(poorAdult.id, 60f);
+        // the poor family loses its last money and food to the rich one (the town's books stay balanced)
+        rich.money += poor.money;
+        rich.food += poor.food;
+        poor.money = 0.0;
+        poor.food = 0.0;
+        poor.lastGiftDay = -1000;
+        long giftsBefore = sim.friendGifts;
+        double giftMoneyBefore = sim.friendGiftMoney;
+        sim.runDays(1);
+        assertTrue(sim.friendGifts > giftsBefore, "a friend's family helped a family in need: gifts=" + sim.friendGifts);
+        assertTrue(sim.friendGiftMoney > giftMoneyBefore + 7.0, "the gift is counted: " + sim.friendGiftMoney);
+        assertTrue(poor.money > 6.0, "the poor family received money: " + poor.money);
+        sim.checkInvariants();
+    }
+
+    @Test
+    void festivalsGiveReliefAndTrust() {
+        // default festival days are day-of-year 90 and 270; the first festival is at the end of day 90
+        Params p = params("enterprise.enabled=false", "social.festivalGrievanceRelief=5.0",
+                "social.festivalTrustGain=1.5", "population.birthsEnabled=false");
+        Simulation sim = new Simulation(p, 1);
+        sim.runDays(89);
+        assertEquals(0, sim.festivalsHeld);
+        Agent a = null;
+        for (Agent x : sim.agents) if (x.alive && x.age >= 18 && x.jobOrg >= 0) { a = x; break; }
+        assertNotNull(a);
+        a.grievance = 30.0;
+        a.trust = 50.0;
+        sim.runDays(1); // day 90: the spring festival
+        assertEquals(1, sim.festivalsHeld, "the festival is held on its day");
+        assertTrue(a.grievance < 30.0 - 5.0, "the festival eases grievance: " + a.grievance);
+        assertTrue(a.trust > 50.4, "the festival adds trust: " + a.trust);
+        sim.runDays(1);
+        assertEquals(1, sim.festivalsHeld, "a festival day comes once a year");
+        Simulation off = new Simulation(params("social.festivalsEnabled=false", "enterprise.enabled=false"), 1);
+        off.runDays(91);
+        assertEquals(0, off.festivalsHeld);
+    }
+
+    @Test
+    void newcomersSettleInVacantHousesAndMustRegister() {
+        // a short year (12 days) so that the yearly arrival of newcomers happens within a fortnight
+        String[] base = {"kinds.house.workHours=0.2", "kinds.house.maxSites=1", "construction.initialSites=1",
+                "population.migrationChancePerYear=1.0", "population.birthsEnabled=true", "population.birthChancePerDay=0.0",
+                "sim.daysPerYear=12", "enterprise.enabled=false", "society.factionsEnabled=false", "conflict.enabled=false",
+                "nature.enabled=false"};
+        String[] on = java.util.Arrays.copyOf(base, base.length + 1);
+        on[base.length] = "population.migrationEnabled=true";
+        Simulation sim = new Simulation(params(on), 2);
+        sim.runDays(12); // the year ends (day 12) and the newcomers settle in the vacant municipal house
+        assertTrue(sim.newcomerFamilies >= 1, "a newcomer family settled in the vacant house: " + sim.newcomerFamilies);
+        assertTrue(sim.newcomers >= 1);
+        int unregisteredNewcomers = 0;
+        for (Household hh : sim.households) {
+            if (hh.members.isEmpty()) continue;
+            boolean allNew = true;
+            for (int id : hh.members) {
+                Agent a = sim.agents.get(id);
+                if (!a.alive) continue;
+                if (a.citizen) allNew = false;
+                // newcomers have no parents in the town
+                if (a.parentId >= 0) allNew = false;
+            }
+            if (allNew) {
+                for (int id : hh.members) {
+                    Agent a = sim.agents.get(id);
+                    if (a.alive && !a.citizen) unregisteredNewcomers++;
+                }
+            }
+        }
+        assertTrue(unregisteredNewcomers >= 1, "newcomers are not citizens yet: " + unregisteredNewcomers);
+        assertTrue(sim.newcomerMoney > 0, "newcomers brought money: " + sim.newcomerMoney);
+        sim.checkInvariants(); // the money and food brought by newcomers are accounted for
+        sim.runDays(2);
+        sim.checkInvariants();
+        String[] off = java.util.Arrays.copyOf(base, base.length + 1);
+        off[base.length] = "population.migrationEnabled=false";
+        Simulation closed = new Simulation(params(off), 2);
+        closed.runDays(12);
+        assertEquals(0, closed.newcomerFamilies);
+    }
+
+    @Test
+    void objectHistorySeriesStayBounded() {
+        uezd.core.model.FloatSeries s = new uezd.core.model.FloatSeries();
+        for (int i = 0; i < 20000; i++) s.add(i);
+        assertTrue(s.size() <= 8192, "the series does not grow without limit: " + s.size());
+        assertEquals(19999f, s.get(s.size() - 1), 1e-6, "the latest value is kept");
     }
 
     // ------------------------------------------------------------------

@@ -51,6 +51,7 @@ public final class RunSummary {
     public double taxes;
     public double allowance;
     public double housingTax;
+    public double wealthTax;
     public int homelessEnd;
     public long evictions;
     public int sickEnd;
@@ -125,6 +126,18 @@ public final class RunSummary {
     public double roadsSpent;
     public long districtsFounded;
     public int pavedCellsEnd;
+    // --- playable policy, friendship, love, festivities, newcomers
+    public boolean sekvestrEnd;
+    public long sekvestrDays;
+    public long manualDoles;
+    public long friendGifts;
+    public double friendGiftMoney;
+    public double crossTieShareEnd;
+    public long weddings;
+    public double weddingGifts;
+    public long festivals;
+    public long newcomers;
+    public long newcomerFamilies;
 
     public LinkedHashMap<String, Object> toMap() {
         LinkedHashMap<String, Object> m = new LinkedHashMap<>();
@@ -176,6 +189,7 @@ public final class RunSummary {
         m.put("taxes", round(taxes));
         m.put("allowance", round(allowance));
         m.put("housingTax", round(housingTax));
+        m.put("wealthTax", round(wealthTax));
         m.put("homelessEnd", homelessEnd);
         m.put("evictions", evictions);
         m.put("sickEnd", sickEnd);
@@ -238,6 +252,17 @@ public final class RunSummary {
         m.put("roadsPaved", roadsPaved);
         m.put("roadsSpent", round(roadsSpent));
         m.put("districtsFounded", districtsFounded);
+        m.put("sekvestrEnd", sekvestrEnd ? 1 : 0);
+        m.put("sekvestrDays", sekvestrDays);
+        m.put("manualDoles", manualDoles);
+        m.put("friendGifts", friendGifts);
+        m.put("friendGiftMoney", round(friendGiftMoney));
+        m.put("crossTieEnd", round(crossTieShareEnd));
+        m.put("weddings", weddings);
+        m.put("weddingGifts", round(weddingGifts));
+        m.put("festivals", festivals);
+        m.put("newcomers", newcomers);
+        m.put("newcomerFamilies", newcomerFamilies);
         return m;
     }
 

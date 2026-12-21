@@ -59,6 +59,8 @@ public class Params {
         public double streetSpeedBonus = 0.12;   // planned town streets are packed earth: a small extra bonus
         public double waterSpeedFactor = 0.55;   // wading through the stream is slow
         public int riverWidth = 2;
+        /** Daily per-object histories for the cards' charts (false for century runs: saves memory). */
+        public boolean recordObjectHistory = true;
     }
 
     public static class NeedsParams {
@@ -303,6 +305,17 @@ public class Params {
         public double taxMin = 0.05;
         public double taxMax = 0.36;
         public double taxTreasuryTarget = 1200.0;        // below it the tax creeps up, above twice it the tax is cut
+        // --- austerity (sekvestr): when the treasury sinks too deep into debt, allowances and public wages are cut
+        public double sekvestrDebtLimit = -2000000.0;
+        public double sekvestrEndTreasury = -500000.0;
+        public double sekvestrAllowanceFactor = 0.75;
+        public double sekvestrWageFactor = 0.9;
+        public double sekvestrGrievancePerDay = 0.5;      // public servants resent unpaid wages
+        // --- wealth levy: a yearly share of every family's savings above a threshold goes to the treasury
+        // (this is how the town shares the profit of its merchants and keeps inequality from running away)
+        public boolean wealthTaxEnabled = true;
+        public double wealthTaxRatePerYear = 0.30;
+        public double wealthTaxThreshold = 300.0;
         public double treasuryInitial = 500.0;           // starting balance of the town treasury
         public double treasuryReserve = 700.0;           // public works never take the treasury below this reserve
         /** State child allowance: coins per child under working age per day, paid from the municipal sector. */
@@ -352,6 +365,24 @@ public class Params {
         public double blameOutsidersTradition = 0.60;
         public double blameSelfSuggestibility = 0.30;
         public double blameSelfTrust = 0.22;
+        // --- friendship, love, festivities: the warm side of life
+        /** Friends (opinion at least tieThreshold) help each other: a poor family gets a small gift from a friend's family. */
+        public boolean friendshipEnabled = true;
+        public double friendGift = 8.0;
+        public int friendGiftMaxPerDay = 3;
+        public int friendGiftCooldownDays = 14;
+        /** Daily grievance of an adult who has no friends at all (loneliness). */
+        public double lonelyGrievancePerDay = 0.12;
+        /** How strongly friendships between members of different societies dampen the growth of tension (0..1). */
+        public double crossTieDamp = 0.5;
+        /** A wedding: friends of the newlyweds bring a small money gift to the new family. */
+        public double weddingGift = 3.0;
+        public int weddingMaxGuests = 12;
+        /** Festivals (day-of-year indices): all residents get grievance relief and a little trust. */
+        public boolean festivalsEnabled = true;
+        public int[] festivalDays = {90, 270};
+        public double festivalGrievanceRelief = 5.0;
+        public double festivalTrustGain = 1.5;
     }
 
     public static class PopulationParams {
@@ -384,6 +415,12 @@ public class Params {
         public boolean pairingEnabled = true;
         /** Daily chance for a single adult woman (18..fertileAgeMax) to find a partner among the single men. */
         public double pairChancePerDay = 0.02;
+        // --- newcomers from outside: they settle in a vacant house, bring money and new convictions, and must register
+        /** Once a year a family from outside may settle in a vacant municipal house (if the town is calm and well fed). */
+        public boolean migrationEnabled = true;
+        public double migrationChancePerYear = 0.35;
+        public double migrationMinSatiety = 65.0;
+        public double migrationMaxUnrest = 35.0;
     }
 
     public static class HealthParams {
@@ -611,6 +648,11 @@ public class Params {
         /** Per tick while rioting on the square: chance to loot one loaf from a shop, chance to brawl with a loyalist. */
         public double riotLootChancePerTick = 0.012;
         public double riotBrawlChancePerTick = 0.002;
+        // --- the player's own bread dole from the Uprava deck (costs the same 1.5 M per resident)
+        public double manualDoleGrievanceRelief = 10.0;
+        public double manualDoleUnrestRelief = 20.0;
+        public double manualDoleTrustGain = 3.0;
+        public int manualDoleCooldownDays = 30;
     }
 
     /**
@@ -634,7 +676,7 @@ public class Params {
         public double founderMaxEq = 0.15;
         public double founderMaxAge = 60.0;
         /** Share of the private firm's daily profit taken by the treasury. */
-        public double profitTaxRate = 0.35;
+        public double profitTaxRate = 0.45;
         /** Private farm (hutor): price paid by the founder, builder-hours, seats and wage. */
         public double farmCost = 90.0;
         public double farmWorkHours = 24.0;
@@ -646,7 +688,7 @@ public class Params {
         /** Working capital kept in the firm; the rest of the daily cash above it goes to the owner. */
         public double keepCash = 60.0;
         /** Daily franchise (patent) fee a private firm pays the treasury out of its cash before profit is split. */
-        public double franchiseFeePerDay = 70.0;
+        public double franchiseFeePerDay = 90.0;
     }
 
     /** Territory growth (new districts with a new street and lots) and paved roads. */

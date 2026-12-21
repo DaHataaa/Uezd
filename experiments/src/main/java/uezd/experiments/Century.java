@@ -57,6 +57,7 @@ public final class Century {
             }
         }
         Params base = ParamLoader.load(null, sets);
+        base.sim.recordObjectHistory = false; // century runs need no per-object daily charts: saves hundreds of MB
         int daysPerYear = base.sim.daysPerYear;
         StringBuilder report = new StringBuilder();
         List<String> csvLines = new ArrayList<>();
@@ -65,7 +66,9 @@ public final class Century {
                 + "civilWarDays,splitDays,fights,fightDeaths,riotDeaths,riotLooted,dolePaid,"
                 + "privateFirmsFounded,privateFirmsEnd,privateProfit,privateSubsidies,enterpriseTax,"
                 + "roadsPaved,roadsSpent,districtsFounded,treasuryEnd,taxRateEnd,taxes,allowance,"
-                + "births,deaths,starveDeaths,evictions,couplesFormed,shopsEnd,farmsEnd,housesEnd,housesBuilt");
+                + "births,deaths,starveDeaths,evictions,couplesFormed,shopsEnd,farmsEnd,housesEnd,housesBuilt,"
+                + "weddings,weddingGifts,friendGifts,friendGiftMoney,festivals,newcomers,newcomerFamilies,"
+                + "sekvestrDays,manualDoles,wealthTax,crossTieEnd");
 
         for (long seed = seedFrom; seed <= seedTo; seed++) {
             Simulation sim = new Simulation(base, seed);
@@ -112,17 +115,22 @@ public final class Century {
                             + "  награблено еды %d, хлебных выдач на %.0f;%n"
                             + "  частных фирм основано %d (работает %d), прибыль владельцам %.0f, субсидии им %.0f, пошлины и налог %.0f;%n"
                             + "  дорог проложено %d (%.0f М), новых посадов %d; казна %.0f, ставка налога %.3f;%n"
-                            + "  родилось %d, умерло %d (голодных %d), выселено %d, пар %d; лавок %d, ферм %d, домов %d (+%d).%n%n",
+                            + "  родилось %d, умерло %d (голодных %d), выселено %d, пар %d; лавок %d, ферм %d, домов %d (+%d);%n"
+                            + "  жизнь: свадеб %d (подарки %.0f М), дружеских подарков %d (%.0f М), праздников %d, переселенцев %d семей (%d чел.),%n"
+                            + "  секвестр %d дн., хлебных выдач игрока %d, налог на достаток %.0f М, дружба между обществами %.1f%%.%n%n",
                     seed, s.ending.label, s.ending.id, s.populationEnd, s.peakPopulation, s.trustEnd, s.grievanceEnd, s.giniEnd,
                     s.riots, s.riotDays, s.concessions, s.suppressedRiots, s.splitDays, s.civilWarDays, s.fights,
                     s.fightDeaths, s.riotDeaths, s.riotLooted, s.dolePaid,
                     s.privateFirmsFounded, s.privateFirmsEnd, s.privateProfit, s.privateSubsidies, s.enterpriseTax,
                     s.roadsPaved, s.roadsSpent, s.districtsFounded, s.treasuryEnd, s.taxRateEnd,
                     s.births, s.deaths, s.starvationDeaths, s.evictions, s.couplesFormed, s.shopsEnd, farms(sim),
-                    s.housesEnd, s.housesBuilt));
+                    s.housesEnd, s.housesBuilt,
+                    s.weddings, s.weddingGifts, s.friendGifts, s.friendGiftMoney, s.festivals, s.newcomerFamilies,
+                    s.newcomers, s.sekvestrDays, s.manualDoles, s.wealthTax, s.crossTieShareEnd * 100.0));
             csvLines.add(String.format(Locale.ROOT,
                     "%d,%d,%s,%d,%d,%.2f,%.2f,%.3f,%.2f,%.2f,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%.2f,"
-                            + "%d,%d,%.2f,%.2f,%.2f,%d,%.2f,%d,%.2f,%.4f,%.2f,%.2f,%d,%d,%d,%d,%d,%d,%d,%d,%d",
+                            + "%d,%d,%.2f,%.2f,%.2f,%d,%.2f,%d,%.2f,%.4f,%.2f,%.2f,%d,%d,%d,%d,%d,%d,%d,%d,%d,"
+                            + "%d,%.2f,%d,%.2f,%d,%d,%d,%d,%d,%.2f,%.4f",
                     seed, years, s.ending.id, s.populationEnd, s.peakPopulation, s.trustEnd, s.grievanceEnd, s.giniEnd,
                     s.unrestEnd, s.factionTensionEnd, s.factionTradEnd, s.factionEqEnd, s.factionMarketEnd, s.factionNoneEnd,
                     s.riots, s.riotDays, s.concessions, s.suppressedRiots, s.civilWarDays, s.splitDays, s.fights,
@@ -130,7 +138,9 @@ public final class Century {
                     s.privateFirmsFounded, s.privateFirmsEnd, s.privateProfit, s.privateSubsidies, s.enterpriseTax,
                     s.roadsPaved, s.roadsSpent, s.districtsFounded, s.treasuryEnd, s.taxRateEnd, s.taxes, s.allowance,
                     s.births, s.deaths, s.starvationDeaths, s.evictions, s.couplesFormed, s.shopsEnd, farms(sim),
-                    s.housesEnd, s.housesBuilt));
+                    s.housesEnd, s.housesBuilt,
+                    s.weddings, s.weddingGifts, s.friendGifts, s.friendGiftMoney, s.festivals, s.newcomerFamilies,
+                    s.newcomers, s.sekvestrDays, s.manualDoles, s.wealthTax, s.crossTieShareEnd));
             System.out.printf(Locale.ROOT, "seed %d, %d years: ending=%s, pop=%d (peak %d), trust=%.1f, griev=%.2f, gini=%.2f, "
                             + "riots=%d (conc %d, supp %d), civilWarDays=%d, splitDays=%d, fights=%d, firms=%d, roads=%d, districts=%d, treasury=%.0f%n",
                     seed, years, s.ending.label, s.populationEnd, s.peakPopulation, s.trustEnd, s.grievanceEnd, s.giniEnd,

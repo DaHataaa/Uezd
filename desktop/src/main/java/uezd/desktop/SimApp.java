@@ -123,8 +123,9 @@ public final class SimApp extends ApplicationAdapter {
     private int selectedBuilding = -1;
     private int summaryTab = 0;          // 0 people, 1 town, 2 market
     private int infoTab = 0;             // tab of the selected resident / building card
-    private static final String[] SUMMARY_TABS = {"Люди", "Город", "Рынок", "Всего"};
-    private static final String[] SUMMARY_TAG_CAPTIONS = {"реалтайм-показатели — меняются каждый тик", "накопленные итоги за всё время"};
+    private static final String[] SUMMARY_TABS = {"Люди", "Город", "Рынок", "Нравы", "Всего"};
+    private static final String[] SUMMARY_TAG_CAPTIONS = {"реалтайм-показатели — меняются каждый тик", "накопленные итоги за всё время",
+            "жизнь городка: смута, общества, частные фирмы и праздники"};
     private static final String[] TABS_RESIDENT = {"Обзор", "Характер", "Быт"};
     private static final String[] TABS_HOUSE = {"Жильцы", "Дом"};
     private static final String[] TABS_SITE = {"Бригада", "Стройка"};
@@ -165,9 +166,13 @@ public final class SimApp extends ApplicationAdapter {
     private boolean upravaExpanded = false;
     private float upravaAnim = 0f;
     private boolean upravaCollapseHover = false, upravaPillHover = false, upravaToggleHover = false;
+    private boolean upravaTaxMinusHover = false, upravaTaxPlusHover = false, upravaDoleHover = false;
     private int upravaOptHover = -1, upravaQueueHover = -1;
     private float upravaCollapseX = 0f, upravaCollapseY = 0f;
     private float upravaToggleX = 0f, upravaToggleY = 0f;
+    private float upravaTaxMinusX = 0f, upravaTaxMinusY = 0f, upravaTaxPlusX = 0f, upravaTaxPlusY = 0f;
+    private float upravaDoleX = 0f, upravaDoleY = 0f;
+    private static final float UPRAVA_BTN_S = 26f, UPRAVA_DOLE_W = 252f, UPRAVA_DOLE_H = 28f;
     private final float[] upravaOptX = new float[5], upravaOptY = new float[5];
     private final Building.Type[] upravaQueueKinds = new Building.Type[5];
     private final int[] upravaQueueCounts = new int[5];
@@ -829,6 +834,10 @@ public final class SimApp extends ApplicationAdapter {
         if (upravaSheetVisible()) {
             if (overHandle(mx, myUp, upravaCollapseX, upravaCollapseY, HANDLE_LONG, HANDLE_SHORT)) { upravaExpanded = false; return true; }
             if (inRect(mx, myUp, upravaToggleX, upravaToggleY, UPRAVA_TOGGLE_W, UPRAVA_TOGGLE_H)) { sim.autoBuild = !sim.autoBuild; return true; }
+            // policy row: income tax −/+ and the player's bread dole
+            if (inRect(mx, myUp, upravaTaxMinusX, upravaTaxMinusY, UPRAVA_BTN_S, UPRAVA_BTN_S)) { sim.setTaxRate(sim.taxRate() - 0.01); return true; }
+            if (inRect(mx, myUp, upravaTaxPlusX, upravaTaxPlusY, UPRAVA_BTN_S, UPRAVA_BTN_S)) { sim.setTaxRate(sim.taxRate() + 0.01); return true; }
+            if (inRect(mx, myUp, upravaDoleX, upravaDoleY, UPRAVA_DOLE_W, UPRAVA_DOLE_H)) { sim.distributeBreadDole(); return true; }
             for (int i = 0; i < UPRAVA_KINDS.length; i++) {
                 if (inRect(mx, myUp, upravaOptX[i], upravaOptY[i], UPRAVA_OPT_W, UPRAVA_OPT_H)) { sim.orderBuild(UPRAVA_KINDS[i]); return true; }
             }
@@ -2728,7 +2737,7 @@ public final class SimApp extends ApplicationAdapter {
         for (int i = 0; i < SUMMARY_TABS.length; i++) {
             glyphs.setText(fontMedium, SUMMARY_TABS[i]);
             float tw = Math.max(58f, glyphs.width + 28f);
-            if (i == 3) {
+            if (i == 4) {
                 cx += 14f;                  // gap + divider between "what is now" and "what has accumulated"
                 sumDividerX = cx - 7f;
             }
@@ -2738,7 +2747,7 @@ public final class SimApp extends ApplicationAdapter {
         }
         sumTabY = sy + PANEL_H - 42f - TAB_H;
         // section strip under the tabs: what kind of figures this tab shows
-        int tagIdx = summaryTab <= 2 ? 0 : 1;
+        int tagIdx = summaryTab <= 3 ? 0 : 1;
         sumTagText = tagIdx == 0 ? "СЕЙЧАС" : "ВСЕГО";
         sumTagHint = SUMMARY_TAG_CAPTIONS[tagIdx];
         glyphs.setText(fontMedium, sumTagText);
@@ -3717,6 +3726,8 @@ public final class SimApp extends ApplicationAdapter {
             case "Статус" -> "положение жителя или дома";
             case "Болезнь" -> "болеет; выздоровеет через N дней";
             case "Семья" -> "дом, в котором живёт семья; нажмите, чтобы открыть";
+            case "Муж" -> "супруг: пара, с которой начата своя семья (свадьба была в городке)";
+            case "Жена" -> "супруга: пара, с которой начата своя семья (свадьба была в городке)";
             case "Денег у семьи" -> "общий кошелёк семьи, М (монеты)";
             case "Еды у семьи" -> "запас еды в семье, единицы еды";
             case "Силы" -> "энергия, 0–100%";
@@ -3773,6 +3784,20 @@ public final class SimApp extends ApplicationAdapter {
             case "Последнее решение" -> "последний заказ управы: вид работ и день, когда он начат";
             case "Прошения" -> "просьбы жителей, обиженных на власть: чего им не хватает (копятся несколько дней)";
             case "Прошений" -> "сколько прошений ждёт ответа управы, чел. (копятся несколько дней)";
+            case "Смута" -> "недовольство городка, 0–100: растёт от обид, нужды, выселений и накала; выше 55 — восстание";
+            case "Накал обществ" -> "напряжение между Традицией, Равенством и Рынком, 0–100; 45 — раскол, 72 — междоусобица";
+            case "Сторонники Традиции" -> "взрослые, чьи убеждения ближе всего к Традиции, чел.";
+            case "Сторонники Равенства" -> "взрослые, чьи убеждения ближе всего к Равенству, чел.";
+            case "Сторонники Рынка" -> "взрослые, чьи убеждения ближе всего к Рынку, чел.";
+            case "Без стороны" -> "взрослые без выраженных убеждений, чел.";
+            case "Драк (всего)" -> "уличные драки за всё время: обиженные, чужаки из обществ и бунтари";
+            case "Бунтов" -> "восстания за всё время: при смуте 55 и выше жители идут на площадь";
+            case "Уступок" -> "бунты, которые управа погасила хлебными выдачами";
+            case "Разгонов" -> "бунты, которые управа разогнала силой";
+            case "Частных фирм" -> "хутора и лавки, основанные семьями (дают владельцам прибыль, а казне — пошлину)";
+            case "Мощёных клеток" -> "клетки улиц, замощённые за счёт казны (быстрее ходьба)";
+            case "Новых посадов" -> "новые улицы с участками, проложенные, когда кончились старые";
+            case "Дружба обществ" -> "доля дружеских связей между людьми из разных обществ, % — она гасит накал";
             case "Лекарей" -> "занятые места лекарей";
             case "Вылечено" -> "пациенты, вылеченные в больнице, чел.";
             case "Сборы за лечение" -> "пошлины, уплаченные пациентами, М (монеты)";
@@ -4432,8 +4457,23 @@ public final class SimApp extends ApplicationAdapter {
         putSeries("Казна", "Казна", SF_MONEY, "", 1, s -> s.treasury);
         putSeries("Недоимка по жилью", "Недоимка по жилью", SF_MONEY, "", -1, s -> s.hhArrears);
         putSeries("Налог на жильё", "Налог на жильё", SF_MONEY2, "", 0, s -> params.fiscal.housingTaxPerDay);
-        putSeries("Налог с зарплат", "Налог с зарплат", SF_PCT, "", 0, s -> params.fiscal.taxRate * 100.0);
+        putSeries("Налог с зарплат", "Налог с зарплат", SF_PCT, "", 0, s -> s.taxRate * 100.0);
         putSeries("Прошений", "Прошений", SF_INT, "чел.", -1, s -> s.councilPetitions);
+        // --- Нравы (жизнь городка)
+        putSeries("Смута", "Смута", SF_INT, "", -1, s -> s.unrest);
+        putSeries("Накал обществ", "Накал обществ", SF_INT, "", -1, s -> s.factionTension);
+        putSeries("Сторонники Традиции", "Сторонники Традиции", SF_INT, "чел.", 0, s -> s.factionTrad);
+        putSeries("Сторонники Равенства", "Сторонники Равенства", SF_INT, "чел.", 0, s -> s.factionEq);
+        putSeries("Сторонники Рынка", "Сторонники Рынка", SF_INT, "чел.", 0, s -> s.factionMarket);
+        putSeries("Без стороны", "Без стороны", SF_INT, "чел.", 0, s -> s.factionNone);
+        putSeries("Драк (всего)", "Драк (всего)", SF_INT, "", -1, s -> s.fights);
+        putSeries("Бунтов", "Бунтов", SF_INT, "", -1, s -> s.riots);
+        putSeries("Уступок", "Уступок", SF_INT, "", 0, s -> s.concessions);
+        putSeries("Разгонов", "Разгонов", SF_INT, "", -1, s -> s.suppressedRiots);
+        putSeries("Частных фирм", "Частных фирм", SF_INT, "", 0, s -> s.privateFirms);
+        putSeries("Мощёных клеток", "Мощёных клеток", SF_INT, "", 1, s -> s.pavedCells);
+        putSeries("Новых посадов", "Новых посадов", SF_INT, "", 1, s -> s.districts);
+        putSeries("Дружба обществ", "Дружба обществ", SF_PCT, "", 1, s -> s.crossTieShare * 100.0);
         // --- Рынок
         putSeries("Цена хлеба", "Цена хлеба", SF_MONEY2, "", -1, s -> s.priceAvg);
         putSeries("Еды в лавках", "Еды в лавках", SF_FOOD, "", 1, s -> s.shopStock);
@@ -4868,7 +4908,8 @@ public final class SimApp extends ApplicationAdapter {
     // =====================================================================
 
     // the council's control deck: a wide one-row strip rising above its pill (header | mode | works | queue)
-    private static final float UPRAVA_W = 1292f, UPRAVA_H = 86f;   // content in the lower 56 px, grab handle on the top edge
+    // two rows: works and orders on top, policy controls (tax, bread dole, town mood) below; grab handle on the top edge
+    private static final float UPRAVA_W = 1292f, UPRAVA_H = 124f, UPRAVA_ROW2 = 38f;
     private static final Building.Type[] UPRAVA_KINDS = {
             Building.Type.SHOP, Building.Type.SCHOOL, Building.Type.HOSPITAL, Building.Type.LAMP, Building.Type.TREE
     };
@@ -4887,11 +4928,18 @@ public final class SimApp extends ApplicationAdapter {
         upravaCollapseX = x + (UPRAVA_W - HANDLE_LONG) * 0.5f;
         upravaCollapseY = y + UPRAVA_H - 20f;
         upravaToggleX = x + 360f;
-        upravaToggleY = y + 16f;
+        upravaToggleY = y + 16f + UPRAVA_ROW2;
         for (int i = 0; i < UPRAVA_KINDS.length; i++) {
             upravaOptX[i] = x + 570f + i * (UPRAVA_OPT_W + UPRAVA_OPT_GAP);
-            upravaOptY[i] = y + 9f;
+            upravaOptY[i] = y + 9f + UPRAVA_ROW2;
         }
+        // policy row: [Налог:] (−) 27% (+)  [Хлебная выдача]  mood / austerity status
+        upravaTaxMinusX = x + 74f;
+        upravaTaxMinusY = y + 8f;
+        upravaTaxPlusX = x + 146f;
+        upravaTaxPlusY = y + 8f;
+        upravaDoleX = x + 200f;
+        upravaDoleY = y + 7f;
         for (int i = 0; i < 5; i++) upravaQueueCounts[i] = 0;
         upravaQueueKindsCount = 0;
         upravaQueueExtra = 0;
@@ -4907,10 +4955,20 @@ public final class SimApp extends ApplicationAdapter {
         }
         for (int i = 0; i < upravaQueueKindsCount; i++) {
             upravaQueueX[i] = x + 1068f + i * (UPRAVA_CHIP_W + UPRAVA_CHIP_GAP);
-            upravaQueueY[i] = y + 19f;
+            upravaQueueY[i] = y + 19f + UPRAVA_ROW2;
             upravaQueueW[i] = UPRAVA_CHIP_W;
             upravaQueueH[i] = UPRAVA_CHIP_H;
         }
+    }
+
+    /** A small round policy button of the Uprava deck (tax −/+): hover ring, surface fill; the sign is drawn as text. */
+    private void drawUpravaRoundBtn(float bx, float by, boolean hover) {
+        if (hover) {
+            shapes.setColor(HOVER_RING[0], HOVER_RING[1], HOVER_RING[2], 1f);
+            shapes.circle(bx + UPRAVA_BTN_S * 0.5f, by + UPRAVA_BTN_S * 0.5f, UPRAVA_BTN_S * 0.5f + 1.8f, 20);
+        }
+        shapes.setColor(SURFACE_HIGH[0], SURFACE_HIGH[1], SURFACE_HIGH[2], 1f);
+        shapes.circle(bx + UPRAVA_BTN_S * 0.5f, by + UPRAVA_BTN_S * 0.5f, UPRAVA_BTN_S * 0.5f, 20);
     }
 
     private String upravaName(Building.Type kind) {
@@ -4926,9 +4984,23 @@ public final class SimApp extends ApplicationAdapter {
             card(x, y, UPRAVA_W, UPRAVA_H);
             // hairline separators between the four blocks of the deck
             shapes.setColor(OUTLINE[0], OUTLINE[1], OUTLINE[2], 0.26f);
-            shapes.rect(x + 348f, y + 9f, 1.2f, 48f);
-            shapes.rect(x + 560f, y + 9f, 1.2f, 48f);
-            shapes.rect(x + 1076f, y + 9f, 1.2f, 48f);
+            shapes.rect(x + 348f, y + 9f + UPRAVA_ROW2, 1.2f, 48f);
+            shapes.rect(x + 560f, y + 9f + UPRAVA_ROW2, 1.2f, 48f);
+            shapes.rect(x + 1076f, y + 9f + UPRAVA_ROW2, 1.2f, 48f);
+            // hairline between the works row and the policy row
+            shapes.rect(x + 18f, y + 44f, UPRAVA_W - 36f, 1.0f);
+            // tax − / + round buttons
+            drawUpravaRoundBtn(upravaTaxMinusX, upravaTaxMinusY, upravaTaxMinusHover);
+            drawUpravaRoundBtn(upravaTaxPlusX, upravaTaxPlusY, upravaTaxPlusHover);
+            // bread dole button (dimmed while its monthly cooldown runs)
+            boolean doleReady = sim.canDistributeBreadDole();
+            if (upravaDoleHover && doleReady) {
+                shapes.setColor(HOVER_RING[0], HOVER_RING[1], HOVER_RING[2], 1f);
+                roundRect(upravaDoleX - 1.6f, upravaDoleY - 1.6f, UPRAVA_DOLE_W + 3.2f, UPRAVA_DOLE_H + 3.2f, 16.0f);
+            }
+            shapes.setColor(doleReady ? SURFACE_HIGH[0] : SURFACE[0], doleReady ? SURFACE_HIGH[1] : SURFACE[1],
+                    doleReady ? SURFACE_HIGH[2] : SURFACE[2], 1f);
+            roundRect(upravaDoleX, upravaDoleY, UPRAVA_DOLE_W, UPRAVA_DOLE_H, 14f);
             drawHandle(upravaCollapseX, upravaCollapseY, HANDLE_LONG, HANDLE_SHORT, 1, upravaCollapseHover);
             boolean on = sim.autoBuild;
             if (upravaToggleHover) {
@@ -4998,14 +5070,15 @@ public final class SimApp extends ApplicationAdapter {
             scissorOn(0f, upravaPillY() + PILL_H, w, h);
             float x = upravaXNow(), y = upravaY();
             // block 1: title, treasury and reserve
+            float ty = y + UPRAVA_ROW2;
             fontName.setColor(INK[0], INK[1], INK[2], 1f);
-            fontName.draw(batch, "Управа", x + 18f, y + 38f);
+            fontName.draw(batch, "Управа", x + 18f, ty + 38f);
             fontSmall.setColor(INK_SOFT[0], INK_SOFT[1], INK_SOFT[2], 1f);
-            fontSmall.draw(batch, "Казна", x + 138f, y + 38f);
+            fontSmall.draw(batch, "Казна", x + 138f, ty + 38f);
             fontBold.setColor(INK[0], INK[1], INK[2], 1f);
-            fontBold.draw(batch, minusSign(compactMoney(sim.treasury)) + " М", x + 186f, y + 39f);
+            fontBold.draw(batch, minusSign(compactMoney(sim.treasury)) + " М", x + 186f, ty + 39f);
             fontSmall.setColor(INK_SOFT[0], INK_SOFT[1], INK_SOFT[2], 0.9f);
-            fontSmall.draw(batch, "запас " + coins0(params.fiscal.treasuryReserve), x + 272f, y + 38f);
+            fontSmall.draw(batch, "запас " + coins0(params.fiscal.treasuryReserve), x + 272f, ty + 38f);
             // block 2: who orders the works
             fontMedium.setColor(INK[0], INK[1], INK[2], 1f);
             fontMedium.draw(batch, sim.autoBuild ? "Город строит сам" : "Строим мы, вручную", upravaToggleX + 14f, upravaToggleY + 21f);
@@ -5024,7 +5097,7 @@ public final class SimApp extends ApplicationAdapter {
             // block 4: the queue (chips are clickable to cancel; kinds beyond two are counted as "+N")
             if (upravaQueueKindsCount == 0) {
                 fontSmall.setColor(INK_SOFT[0], INK_SOFT[1], INK_SOFT[2], 0.9f);
-                fontSmall.draw(batch, "очередь пуста", x + 1090f, y + 38f);
+                fontSmall.draw(batch, "очередь пуста", x + 1090f, y + 38f + UPRAVA_ROW2);
             } else {
                 for (int i = 0; i < upravaQueueKindsCount; i++) {
                     String t = upravaName(upravaQueueKinds[i]);
@@ -5036,8 +5109,33 @@ public final class SimApp extends ApplicationAdapter {
                 }
                 if (upravaQueueExtra > 0) {
                     fontSmall.setColor(INK_SOFT[0], INK_SOFT[1], INK_SOFT[2], 0.9f);
-                    fontSmall.draw(batch, "+" + upravaQueueExtra, x + 1068f + 2f * (UPRAVA_CHIP_W + UPRAVA_CHIP_GAP) + 2f, y + 37f);
+                    fontSmall.draw(batch, "+" + upravaQueueExtra, x + 1068f + 2f * (UPRAVA_CHIP_W + UPRAVA_CHIP_GAP) + 2f, y + 37f + UPRAVA_ROW2);
                 }
+            }
+            // ---- policy row: income tax − rate +, bread dole, and the mood of the town
+            {
+                float py = y + 8f;
+                fontSmall.setColor(INK_SOFT[0], INK_SOFT[1], INK_SOFT[2], 1f);
+                fontSmall.draw(batch, "Налог", x + 18f, py + 18f);
+                fontMedium.setColor(INK[0], INK[1], INK[2], 1f);
+                drawCentered(fontMedium, "−", upravaTaxMinusX + UPRAVA_BTN_S * 0.5f, py + 18.5f);
+                String rateText = Math.round(sim.taxRate() * 100) + "%";
+                drawCentered(fontMedium, rateText, upravaTaxMinusX + UPRAVA_BTN_S + 9f + 26f, py + 18.5f);
+                drawCentered(fontMedium, "+", upravaTaxPlusX + UPRAVA_BTN_S * 0.5f, py + 18.5f);
+                boolean doleReady = sim.canDistributeBreadDole();
+                String doleText = doleReady
+                        ? "Хлебная выдача · " + coins0(sim.breadDoleCost())
+                        : "Выдача будет через " + Math.max(1, params.unrest.manualDoleCooldownDays - (sim.currentDay() - sim.lastManualDoleDay)) + " дн.";
+                fontMedium.setColor(doleReady ? INK[0] : INK_SOFT[0], doleReady ? INK[1] : INK_SOFT[1], doleReady ? INK[2] : INK_SOFT[2], doleReady ? 1f : 0.75f);
+                drawCentered(fontMedium, doleText, upravaDoleX + UPRAVA_DOLE_W * 0.5f, py + 18.5f);
+                // town mood and austerity warning
+                String mood = "Смута " + Math.round(sim.unrest) + " · Накал " + Math.round(sim.factionTension)
+                        + " · Драк " + sim.fights + " · Бунтов " + sim.riots;
+                if (sim.sekvestr) mood += " · СЕКВЕСТР";
+                fontSmall.setColor(sim.sekvestr ? IC_RED[0] : (sim.unrest >= params.unrest.riotThreshold - 15 ? IC_RED[0] : INK_SOFT[0]),
+                        sim.sekvestr ? IC_RED[1] : (sim.unrest >= params.unrest.riotThreshold - 15 ? IC_RED[1] : INK_SOFT[1]),
+                        sim.sekvestr ? IC_RED[2] : (sim.unrest >= params.unrest.riotThreshold - 15 ? IC_RED[2] : INK_SOFT[2]), 0.95f);
+                fontSmall.draw(batch, mood, x + 476f, py + 18f);
             }
             scissorBase();
         }
@@ -5085,6 +5183,9 @@ public final class SimApp extends ApplicationAdapter {
         upravaCollapseHover = false;
         upravaPillHover = false;
         upravaToggleHover = false;
+        upravaTaxMinusHover = false;
+        upravaTaxPlusHover = false;
+        upravaDoleHover = false;
         upravaOptHover = -1;
         upravaQueueHover = -1;
         chartFlyCollapseHover = false;
@@ -5185,6 +5286,9 @@ public final class SimApp extends ApplicationAdapter {
         } else if (upravaSheetVisible()) {
             upravaCollapseHover = overHandle(mx, my, upravaCollapseX, upravaCollapseY, HANDLE_LONG, HANDLE_SHORT);
             upravaToggleHover = inRect(mx, my, upravaToggleX, upravaToggleY, UPRAVA_TOGGLE_W, UPRAVA_TOGGLE_H);
+            upravaTaxMinusHover = inRect(mx, my, upravaTaxMinusX, upravaTaxMinusY, UPRAVA_BTN_S, UPRAVA_BTN_S);
+            upravaTaxPlusHover = inRect(mx, my, upravaTaxPlusX, upravaTaxPlusY, UPRAVA_BTN_S, UPRAVA_BTN_S);
+            upravaDoleHover = inRect(mx, my, upravaDoleX, upravaDoleY, UPRAVA_DOLE_W, UPRAVA_DOLE_H);
             for (int i = 0; i < UPRAVA_KINDS.length; i++) {
                 if (inRect(mx, my, upravaOptX[i], upravaOptY[i], UPRAVA_OPT_W, UPRAVA_OPT_H)) { upravaOptHover = i; break; }
             }
@@ -5197,6 +5301,11 @@ public final class SimApp extends ApplicationAdapter {
                             ? "Управа заказывает сама: дефицит служб, прошения и обида жителей — нажмите, чтобы строить вручную"
                             : "Город заказывает работы сам — нажмите, чтобы строить вручную")
                     : "Работы идут по вашим заказам — нажмите, чтобы город строил сам";
+            else if (upravaTaxMinusHover) tipText = "Снизить подоходный налог на 1%: легче жителям, меньше денег казне (сейчас " + Math.round(sim.taxRate() * 100) + "%)";
+            else if (upravaTaxPlusHover) tipText = "Поднять подоходный налог на 1%: больше денег казне, но больше обид (сейчас " + Math.round(sim.taxRate() * 100) + "%)";
+            else if (upravaDoleHover) tipText = sim.canDistributeBreadDole()
+                    ? "Хлебная выдача: раздать по " + f1(params.unrest.riotDolePerResident) + " М каждому жителю из казны — обида и смута падают"
+                    : "Хлебная выдача уже была недавно: повторить можно через " + Math.max(1, params.unrest.manualDoleCooldownDays - (sim.currentDay() - sim.lastManualDoleDay)) + " дн.";
             else if (upravaOptHover >= 0) tipText = "Заказать: " + UPRAVA_NAMES[upravaOptHover] + " · " + coins0(sim.publicWorkCost(UPRAVA_KINDS[upravaOptHover]));
             else if (upravaQueueHover >= 0) tipText = "Отменить последний заказ: " + upravaName(upravaQueueKinds[upravaQueueHover]);
             if (!tipText.isEmpty()) {
@@ -5494,8 +5603,35 @@ public final class SimApp extends ApplicationAdapter {
             addMetric(list, IC_COIN, "Казна", coins(sim.treasury), iconX, labelX, rightX, y, maxW); y -= step;
             addMetric(list, IC_HOUSE_WARN, "Недоимка по жилью", f1(hhArrears) + " М", iconX, labelX, rightX, y, maxW); y -= step;
             addMetric(list, IC_HOUSE_COIN, "Налог на жильё", f2(params.fiscal.housingTaxPerDay) + " М/день", iconX, labelX, rightX, y, maxW); y -= step;
-            addMetric(list, IC_RECEIPT, "Налог с зарплат", pct(params.fiscal.taxRate * 100), iconX, labelX, rightX, y, maxW); y -= step;
+            addMetric(list, IC_RECEIPT, "Налог с зарплат", pct(sim.taxRate() * 100), iconX, labelX, rightX, y, maxW); y -= step;
             addMetric(list, IC_NOTE, "Прошений", "" + Math.round(sim.councilPetitionsTotal()), iconX, labelX, rightX, y, maxW);
+        } else if (summaryTab == 3) {
+            // real-time: life — unrest, societies, conflicts, enterprise, friendships
+            int fTrad = 0, fEq = 0, fMkt = 0, fNone = 0, firms = 0;
+            for (Agent a : sim.agents) {
+                if (!a.alive || a.age < params.population.adultAge) continue;
+                switch (a.faction) {
+                    case TRADITION -> fTrad++;
+                    case EQUALITY -> fEq++;
+                    case MARKET -> fMkt++;
+                    default -> fNone++;
+                }
+            }
+            for (Org o : sim.orgs) if (o.ownerHouseholdId >= 0) firms++;
+            addMetric(list, IC_FLAME, "Смута", f1(sim.unrest), iconX, labelX, rightX, y, maxW); y -= step;
+            addMetric(list, IC_BOLT, "Накал обществ", f1(sim.factionTension), iconX, labelX, rightX, y, maxW); y -= step;
+            addMetric(list, IC_BOOK, "Сторонники Традиции", "" + fTrad, iconX, labelX, rightX, y, maxW); y -= step;
+            addMetric(list, IC_SCALES, "Сторонники Равенства", "" + fEq, iconX, labelX, rightX, y, maxW); y -= step;
+            addMetric(list, IC_CART, "Сторонники Рынка", "" + fMkt, iconX, labelX, rightX, y, maxW); y -= step;
+            addMetric(list, IC_PEOPLE, "Без стороны", "" + fNone, iconX, labelX, rightX, y, maxW); y -= step;
+            addMetric(list, IC_TARGET, "Драк (всего)", "" + sim.fights, iconX, labelX, rightX, y, maxW); y -= step;
+            addMetric(list, IC_MEGAPHONE, "Бунтов", "" + sim.riots, iconX, labelX, rightX, y, maxW); y -= step;
+            addMetric(list, IC_BREAD, "Уступок", "" + sim.concessions, iconX, labelX, rightX, y, maxW); y -= step;
+            addMetric(list, IC_SHIELD, "Разгонов", "" + sim.suppressedRiots, iconX, labelX, rightX, y, maxW); y -= step;
+            addMetric(list, IC_STORE, "Частных фирм", "" + firms, iconX, labelX, rightX, y, maxW); y -= step;
+            addMetric(list, IC_LIST, "Мощёных клеток", "" + sim.roadsPaved, iconX, labelX, rightX, y, maxW); y -= step;
+            addMetric(list, IC_HOUSE, "Новых посадов", "" + sim.districtsFounded, iconX, labelX, rightX, y, maxW); y -= step;
+            addMetric(list, IC_CHAT, "Дружба обществ", pct(sim.crossTieShare * 100), iconX, labelX, rightX, y, maxW);
         } else if (summaryTab == 2) {
             // real-time: market
             addMetric(list, IC_BREAD, "Цена хлеба", f2(price) + " М", iconX, labelX, rightX, y, maxW); y -= step;
@@ -5540,6 +5676,11 @@ public final class SimApp extends ApplicationAdapter {
             if (homeLink) addNavMetric(list, IC_FAMILY, "Семья", home, iconX, labelX, rightX, y, maxW);
             else addMetric(list, IC_FAMILY, "Семья", home, iconX, labelX, rightX, y, maxW);
             y -= 24f;
+            if (a.spouseId >= 0 && a.spouseId < sim.agents.size() && sim.agents.get(a.spouseId).alive) {
+                Agent sp = sim.agents.get(a.spouseId);
+                addMetric(list, IC_HEART, sp.male == a.male ? "Пара" : (a.male ? "Жена" : "Муж"), sp.name, iconX, labelX, rightX, y, maxW);
+                y -= 24f;
+            }
             addMetric(list, IC_PURSE, "Денег у семьи", coins(hh.money), iconX, labelX, rightX, y, maxW); y -= 24f;
             addMetric(list, IC_CRATE, "Еды у семьи", food(hh.food), iconX, labelX, rightX, y, maxW); y -= 24f;
             addMetric(list, IC_BOWL, "Сытость", pct(a.satiety), iconX, labelX, rightX, y, maxW); y -= 24f;
@@ -5909,6 +6050,12 @@ public final class SimApp extends ApplicationAdapter {
     }
 
     /** Right-aligned text for the value column of list rows. */
+    /** Draws a single line centred on the given x (using the shared glyph layout helper for its width). */
+    private void drawCentered(BitmapFont f, String text, float cx, float y) {
+        glyphs.setText(f, text);
+        f.draw(batch, text, cx - glyphs.width * 0.5f, y);
+    }
+
     private void drawRight(BitmapFont f, String text, float rightEdge, float y) {
         glyphs.setText(f, text);
         f.draw(batch, text, rightEdge - glyphs.width, y);

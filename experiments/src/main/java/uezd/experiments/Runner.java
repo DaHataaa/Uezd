@@ -269,7 +269,8 @@ public final class Runner {
     private static void writeDaily(Path file, Simulation sim) throws IOException {
         try (BufferedWriter w = Files.newBufferedWriter(file, StandardCharsets.UTF_8)) {
             w.write("day,season,weather,pop,adults,employed,unempRate,satiety,energy,health,mood,trust,grievance,aggrieved,blameGov,gini,price,shopStock,avgQueue,maxQueue,starving,births,deaths,starveDeaths,purchases,giveups,stockouts,foodTotal,moneyTotal,treasury,taxes,allowance,homeless,vacantHouses,evictions,housingTax,citizens,schoolKids,registrations,sick,illnessCases,illnessDeaths,healedCases,treatmentFees,houses,constructionSites,housesBuilt,harvestShock,talks,ties,shops,schools,hospitals,lamps,trees,litShare,greenShare,civicSites,civicBuilt,lampsBuilt,treesPlanted,councilPetitions,strolls,hhArrears,hhFood,hhMoney,spoiledFood," +
-                    "unrest,rioting,factionTension,civilWar,factionTrad,factionEq,factionMarket,factionNone,fights,privateFirms,pavedCells,districts");
+                    "unrest,rioting,factionTension,civilWar,factionTrad,factionEq,factionMarket,factionNone,fights,privateFirms,pavedCells,districts," +
+                    "taxRate,sekvestr,crossTieShare,riots,concessions,suppressedRiots");
             w.newLine();
             for (DailySnapshot s : sim.daily) {
                 double unemp = s.adults > 0 ? (double) s.unemployedAdults / s.adults : 0;
@@ -293,7 +294,9 @@ public final class Runner {
                         r2(s.hhArrears), r2(s.hhFood), r2(s.hhMoney), r2(s.spoiledFood),
                         r2(s.unrest), s.rioting ? "1" : "0", r2(s.factionTension), s.civilWar ? "1" : "0",
                         "" + s.factionTrad, "" + s.factionEq, "" + s.factionMarket, "" + s.factionNone,
-                        "" + s.fights, "" + s.privateFirms, "" + s.pavedCells, "" + s.districts));
+                        "" + s.fights, "" + s.privateFirms, "" + s.pavedCells, "" + s.districts,
+                        r3(s.taxRate), s.sekvestr ? "1" : "0", r3(s.crossTieShare), "" + s.riots, "" + s.concessions,
+                        "" + s.suppressedRiots));
                 w.newLine();
             }
         }
