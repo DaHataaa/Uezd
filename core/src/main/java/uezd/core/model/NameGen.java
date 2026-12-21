@@ -35,8 +35,9 @@ public final class NameGen {
     }
 
     private static String feminize(String surname) {
-        if (surname.endsWith("ий")) return surname.substring(0, surname.length() - 2) + "ая";
-        if (surname.endsWith("ой")) return surname.substring(0, surname.length() - 2) + "ая";
+        if (surname.endsWith("ий") || surname.endsWith("ой") || surname.endsWith("ый")) {
+            return surname.substring(0, surname.length() - 2) + "ая";
+        }
         return surname + "а";
     }
 }

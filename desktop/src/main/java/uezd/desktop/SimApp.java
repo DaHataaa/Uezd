@@ -59,6 +59,7 @@ public final class SimApp extends ApplicationAdapter {
     private static final float[] ON_SECONDARY_CONTAINER = {0.043f, 0.180f, 0.184f};
     private static final float[] OUTLINE = {0.478f, 0.541f, 0.541f};             // #7A8A8A
     private static final float[] GOLD = {0.851f, 0.596f, 0.114f};                // #D9981D
+    private static final float[] RATING_CONTAINER = {0.976f, 0.910f, 0.722f};    // warm chip of the town rating
 
     // ---- residents
     // Resident colours: deeper and more saturated than the paper tints so every dot reads on grass, sand and at dusk.
@@ -71,6 +72,7 @@ public final class SimApp extends ApplicationAdapter {
     private static final float[] COL_IDLE = {0.357f, 0.431f, 0.525f};     // steel slate (rests and strolls)
     private static final float[] COL_HUNGRY = {0.863f, 0.294f, 0.243f};   // signal red
     private static final float[] COL_RIOT = {0.720f, 0.090f, 0.180f};     // deep crimson: rioting on the square
+    private static final float[] COL_LOVE = {0.86f, 0.25f, 0.42f};        // hearts of newlyweds on the map
 
     /** Daylight keyframes: hour, red, green, blue. */
     private static final double[][] LIGHT_KEYS = {
@@ -166,7 +168,9 @@ public final class SimApp extends ApplicationAdapter {
     private boolean upravaExpanded = false;
     private float upravaAnim = 0f;
     private boolean upravaCollapseHover = false, upravaPillHover = false, upravaToggleHover = false;
-    private boolean upravaTaxMinusHover = false, upravaTaxPlusHover = false, upravaDoleHover = false;
+    private boolean upravaTaxMinusHover = false, upravaTaxPlusHover = false, upravaDoleHover = false, upravaFestHover = false;
+    private float upravaFestX = 0f, upravaFestY = 0f;
+    private static final float UPRAVA_FEST_W = 244f, UPRAVA_FEST_H = 28f;
     private int upravaOptHover = -1, upravaQueueHover = -1;
     private float upravaCollapseX = 0f, upravaCollapseY = 0f;
     private float upravaToggleX = 0f, upravaToggleY = 0f;
@@ -185,6 +189,38 @@ public final class SimApp extends ApplicationAdapter {
     private String infoBadgeText = "";
     private float infoBadgeX = 0f, infoBadgeY = 0f, infoBadgeW = 0f;
     private float[] infoBadgeBg = SURFACE_HIGH;
+
+    // ---- chronicle ticker (bottom centre) and its rising sheet: latest news, the council's agenda, town rating
+    private boolean chronExpanded = false;
+    private float chronAnim = 0f;
+    private boolean chronPillHover = false, chronCollapseHover = false;
+    private float chronCollapseX = 0f, chronCollapseY = 0f;
+    private static final float CHRON_W = 700f, CHRON_H = 470f;
+    private static final int CHRON_ROWS = 9;
+    private final float[] chronRowX = new float[CHRON_ROWS], chronRowY = new float[CHRON_ROWS],
+            chronRowW = new float[CHRON_ROWS], chronRowH = new float[CHRON_ROWS];
+    private int chronRowCount = 0;
+    private int chronHoverRow = -1;
+    private final java.util.ArrayList<Simulation.ChronicleEvent> chronShown = new java.util.ArrayList<>();
+    // the ticker line: newest news, big news held a little longer (and flashed), or a piece of advice on idle days
+    private String tickerKind = "", tickerText = "", tickerDate = "";
+    private int tickerTier = 1;
+    private long tickerSeq = -1;
+    private float tickerSince = -100f;
+    private boolean tickerAdvice = false;
+    // map ping: a pulsing ring on the spot of a chronicle event the player clicked
+    private double pingX = -1, pingY = -1;
+    private float pingUntil = -10f;
+    // map burst: a short ring where fresh big news happened (riots, festivals, goals, schools...)
+    private long burstSeenSeq = -1;
+    private double burstX = -1, burstY = -1;
+    private float burstUntil = -10f;
+    private float[] burstColor = {0.85f, 0.60f, 0.11f};
+    // top-bar town rating chip (stars)
+    private float ratingChipX = 0f, ratingChipW = 0f;
+    private static final float RATING_PIP_R = 3.1f, RATING_PIP_STEP = 9.5f;
+    // the town's year starts in March (the core's MONTH_LABEL order): month index = dayOfYear / 30
+    private static final String[] MONTHS_SHORT = {"мар", "апр", "май", "июн", "июл", "авг", "сен", "окт", "ноя", "дек", "янв", "фев"};
 
     /**
      * One metric: in detailed mode it is a labeled row with a dotted leader; in compact mode a tile with a big
@@ -338,7 +374,7 @@ public final class SimApp extends ApplicationAdapter {
     private float titleEndX = 160f;
     private boolean hintVisible = false;
     private float topHintX = 0f;
-    private static final String HINT = "SPACE — пауза  1–7 — скорость  WASD — камера  колесо — зум  TAB — вкладка  L — вид  Backspace — назад";
+    private static final String HINT = "SPACE — пауза  1–7 — скорость  WASD — камера  колесо — зум  TAB — вкладка  L — вид  C — хроника  Backspace — назад";
 
     // ---- screen layout (up coordinates, y = 0 at the bottom):
     //   left, vertically centred   — the summary (collapsed rail or full sheet), sliding out of the left edge;
@@ -350,7 +386,7 @@ public final class SimApp extends ApplicationAdapter {
     private static final float RAIL_W = 196, RAIL_H = 600;                   // its collapsed rail form
     private static final float TOPBAR_H = 54;
     private static final float TAB_H = 28f;
-    private static final float LEGEND_W = 330, LEGEND_H = 320;
+    private static final float LEGEND_W = 330, LEGEND_H = 388;
     private static final float LEGEND_PILL_W = 196, UPRAVA_PILL_W = 150, PILL_H = 46f, CONTROLS_Y = 14f;
     private static final float SHEET_GAP = 10f;                              // gap between a bottom pill and its sheet
     private static final float CARD_W = 500, CARD_COMPACT_H = 160f, CARD_H = 440f, CARD_MIN_H = 196f, CARD_TOP_GAP = 16f;
@@ -473,6 +509,8 @@ public final class SimApp extends ApplicationAdapter {
                     case "card", "c" -> { cardExpanded = true; cardAnim = 1f; }
                     case "legend", "l" -> { legendExpanded = true; legendAnim = 1f; }
                     case "uprava", "u" -> { upravaExpanded = true; upravaAnim = 1f; }
+                    case "chronicle", "chron", "h" -> { chronExpanded = true; chronAnim = 1f; }
+                    case "near", "close" -> zoom = 2.6;   // demo/screenshot helper: close-up of the town centre
                     case "all", "a" -> {
                         summaryExpanded = legendExpanded = cardExpanded = true;
                         summaryAnim = legendAnim = cardAnim = 1f;
@@ -752,6 +790,10 @@ public final class SimApp extends ApplicationAdapter {
             }
         }
         if (Gdx.input.isKeyJustPressed(Input.Keys.L)) toggleDetail();
+        if (Gdx.input.isKeyJustPressed(Input.Keys.C)) {
+            chronExpanded = !chronExpanded;
+            if (chronExpanded) { upravaExpanded = false; legendExpanded = false; }
+        }
 
         double pan = 22.0 * dt * Math.max(0.6, zoom);
         if (!alt) {
@@ -838,6 +880,7 @@ public final class SimApp extends ApplicationAdapter {
             if (inRect(mx, myUp, upravaTaxMinusX, upravaTaxMinusY, UPRAVA_BTN_S, UPRAVA_BTN_S)) { sim.setTaxRate(sim.taxRate() - 0.01); return true; }
             if (inRect(mx, myUp, upravaTaxPlusX, upravaTaxPlusY, UPRAVA_BTN_S, UPRAVA_BTN_S)) { sim.setTaxRate(sim.taxRate() + 0.01); return true; }
             if (inRect(mx, myUp, upravaDoleX, upravaDoleY, UPRAVA_DOLE_W, UPRAVA_DOLE_H)) { sim.distributeBreadDole(); return true; }
+            if (inRect(mx, myUp, upravaFestX, upravaFestY, UPRAVA_FEST_W, UPRAVA_FEST_H)) { sim.holdFestival(); return true; }
             for (int i = 0; i < UPRAVA_KINDS.length; i++) {
                 if (inRect(mx, myUp, upravaOptX[i], upravaOptY[i], UPRAVA_OPT_W, UPRAVA_OPT_H)) { sim.orderBuild(UPRAVA_KINDS[i]); return true; }
             }
@@ -846,7 +889,7 @@ public final class SimApp extends ApplicationAdapter {
             }
             if (inRect(mx, myUp, upravaXNow(), upravaY(), UPRAVA_W, UPRAVA_H)) return true;
         }
-        if (overUpravaPill) { upravaExpanded = !upravaExpanded; return true; }
+        if (overUpravaPill) { upravaExpanded = !upravaExpanded; if (upravaExpanded) chronExpanded = false; return true; }
         // ---- selected resident / building: handle (expand / collapse), history arrows, tabs, rows / tiles
         if (cardShown()) {
             if (overHandle(mx, myUp, cardHandleX, cardHandleY, HANDLE_LONG, HANDLE_SHORT)) {
@@ -964,7 +1007,27 @@ public final class SimApp extends ApplicationAdapter {
         }
         if (inRect(mx, myUp, legendPillX(), legendPillY(), LEGEND_PILL_W, PILL_H)) {
             legendExpanded = !legendExpanded;
+            if (legendExpanded) chronExpanded = false;
             return true;
+        }
+        // ---- chronicle ticker (bottom centre): the pill toggles the sheet; a click on a news row jumps to its place
+        if (chronSheetVisible() && overHandle(mx, myUp, chronCollapseX, chronCollapseY, HANDLE_LONG, HANDLE_SHORT)) {
+            chronExpanded = false;
+            return true;
+        }
+        if (inRect(mx, myUp, chronPillX(), chronPillY(), chronPillW(), PILL_H)) {
+            chronExpanded = !chronExpanded;
+            if (chronExpanded) { upravaExpanded = false; legendExpanded = false; }
+            return true;
+        }
+        if (chronSheetVisible()) {
+            for (int i = 0; i < chronRowCount; i++) {
+                if (inRect(mx, myUp, chronRowX[i], chronRowY[i], chronRowW[i], chronRowH[i])) {
+                    focusOnEvent(chronShown.get(i));
+                    return true;
+                }
+            }
+            if (inRect(mx, myUp, chronXNow(), chronYNow(), CHRON_W, CHRON_H)) return true;
         }
         if (myUp >= h - TOPBAR_H) return true;
         // ---- the rest of the HUD only swallows the click, the map behind it is never selected by accident
@@ -1384,6 +1447,7 @@ public final class SimApp extends ApplicationAdapter {
         layoutTopBar();
         layoutTabs();
         layoutMetrics();
+        layoutChronicle();
 
         Gdx.gl.glClearColor(0.50f * ambR, 0.615f * ambG, 0.51f * ambB, 1f);
         Gdx.gl.glClear(GL20.GL_COLOR_BUFFER_BIT);
@@ -1406,11 +1470,15 @@ public final class SimApp extends ApplicationAdapter {
         drawSelectionGlow();
         drawAgents();
         drawWeatherOverlay();
+        drawFestivalOverlay();
         shapes.end();
 
-        // selection highlight sits on the map, underneath every HUD card
+        // selection highlight and mood rings sit on the map, underneath every HUD card
         shapes.begin(ShapeRenderer.ShapeType.Line);
+        drawMoodRings();
         drawSelectionRing();
+        drawBurstRing();
+        drawPingRing();
         shapes.end();
 
         shapes.begin(ShapeRenderer.ShapeType.Filled);
@@ -2148,9 +2216,7 @@ public final class SimApp extends ApplicationAdapter {
             // rough — is at alpha 1.0, always. The task phase is re-checked here so a walker can never be faded even
             // if the core ever left a placeId on them while moving.
             boolean inside = agentInsideNow(a);
-            float r = cs * (a.age < params.population.workAge ? 0.17f : 0.25f);
-            if (inside) r = Math.min(r, cs * 0.19f); // indoors residents are drawn smaller so they never touch the walls
-            r = Math.max(2.2f, Math.min(r, 13f));
+            float r = agentDotRadius(a, cs, inside);
             float alpha = 1f;
             if (inside) {
                 float k = 0f; // 0 = hidden in the house, 1 = full x-ray
@@ -2177,7 +2243,116 @@ public final class SimApp extends ApplicationAdapter {
                 shapes.rect(px - cr, py + r + 2.4f, cr * 2f, cr * 0.72f);
                 shapes.rect(px - cr * 0.36f, py + r + 2.4f - cr * 0.64f, cr * 0.72f, cr * 2f);
             }
+            // ---- moods and feelings, right on the map:
+            // newlyweds carry a little heart while out on the street; content residents sparkle now and then;
+            // the hungry get a red exclamation mark (the rings of the aggrieved and the rioting are drawn in the line pass)
+            if (!inside && a.weddingDay >= 0 && a.spouseId >= 0 && sim.currentDay() - a.weddingDay <= 24) {
+                float hs = Math.max(3.0f, Math.min(5.4f, r * 0.72f));
+                float bob = 1.0f * (float) Math.sin(uiTime * 3.2f + a.id * 1.3f);
+                drawHeartShape(px, py + r + hs * 1.7f + 2.4f + bob, hs, COL_LOVE, 0.96f * alpha);
+            } else if (!a.sick && a.age >= params.population.adultAge && a.grievance < 4.0 && a.trust >= 62.0
+                    && a.satiety >= 55.0 && a.task.type != TaskType.RIOT) {
+                float tw = (float) Math.sin(uiTime * 2.6f + a.id * 1.7f);
+                if (tw > 0.45f) {
+                    float k = (tw - 0.45f) / 0.55f;
+                    float ls = Math.max(1.8f, Math.min(3.2f, r * 0.42f)) * (0.7f + 0.3f * k);
+                    drawSpark(px + r * 0.95f, py + r * 1.05f, ls, Math.max(0.7f, ls * 0.34f), 0.9f * k * alpha);
+                }
+            }
+            // the mark shows on a close-up, or for the truly starving at any zoom (otherwise it would crowd the dots)
+            if (a.satiety < 14.0 && !a.sick && (cs >= 24.0f || a.satiety < 7.0)) {
+                float es = Math.max(1.4f, Math.min(2.4f, r * 0.26f));
+                float ex = px, ey = py + r + 2.8f;
+                shapes.setColor(0.80f, 0.17f, 0.14f, 0.95f * alpha);
+                shapes.rect(ex - es * 0.5f, ey + es * 0.9f, es, es * 2.0f);
+                shapes.circle(ex, ey + es * 0.35f, es * 0.62f, 8);
+            }
         }
+    }
+
+    /** Radius of a resident's dot on the map (children are smaller, people indoors even smaller). */
+    private float agentDotRadius(Agent a, float cs, boolean inside) {
+        float r = cs * (a.age < params.population.workAge ? 0.17f : 0.25f);
+        if (inside) r = Math.min(r, cs * 0.19f); // indoors residents are drawn smaller so they never touch the walls
+        return Math.max(2.2f, Math.min(r, 13f));
+    }
+
+    /**
+     * Rings of mood on the map (line pass, drawn under the selection): a crimson pulsing ring for those who riot on
+     * the square, a red ring for the aggrieved (grievance 50+) and a thin red ring around the hungry.
+     */
+    private void drawMoodRings() {
+        float cs = (float) (cellPx * zoom);
+        float cursorSx = demoHoverX >= 0 ? demoHoverX : Gdx.input.getX();
+        float cursorSy = demoHoverX >= 0 ? h - demoHoverY : h - Gdx.input.getY();
+        double curX = toCellX(cursorSx), curY = toCellY(cursorSy);
+        for (int i = 0; i < sim.agents.size(); i++) {
+            Agent a = sim.agents.get(i);
+            if (!a.alive) continue;
+            boolean aggrieved = a.grievance >= 50.0;
+            boolean hungry = a.satiety < 14.0;
+            boolean rioting = a.task.type == TaskType.RIOT;
+            if (!aggrieved && !hungry && !rioting) continue;
+            boolean inside = agentInsideNow(a);
+            double ax = drawCellX(a), ay = drawCellY(a);
+            float alpha = 1f;
+            if (inside) {
+                double d = Math.hypot(ax - curX, ay - curY);
+                if (d >= XRAY_OUTER_CELLS) continue;
+                float k = (float) Math.max(0f, Math.min(1f, (XRAY_OUTER_CELLS - d) / (XRAY_OUTER_CELLS - XRAY_INNER_CELLS)));
+                alpha = INDOOR_ALPHA + (1f - INDOOR_ALPHA) * k;
+            }
+            float px = sx(ax), py = sy(ay);
+            if (px < -20 || px > w + 20 || py < -20 || py > h + 20) continue;
+            float r = agentDotRadius(a, cs, inside);
+            float ph = a.id * 0.9f;
+            if (rioting) {
+                float pulse = 0.5f + 0.5f * (float) Math.sin(uiTime * 6.0f + ph);
+                Gdx.gl.glLineWidth(2.2f);
+                shapes.setColor(0.62f, 0.05f, 0.12f, (0.70f + 0.25f * pulse) * alpha);
+                shapes.circle(px, py, r + 3.2f + 1.1f * pulse, 20);
+                Gdx.gl.glLineWidth(1.6f);
+                shapes.setColor(0.62f, 0.05f, 0.12f, 0.45f * alpha);
+                shapes.circle(px, py, r + 6.4f + 1.6f * pulse, 22);
+            } else if (aggrieved) {
+                float pulse = 0.5f + 0.5f * (float) Math.sin(uiTime * 3.4f + ph);
+                Gdx.gl.glLineWidth(1.9f);
+                shapes.setColor(0.80f, 0.20f, 0.16f, (0.55f + 0.35f * pulse) * alpha);
+                shapes.circle(px, py, r + 2.8f + 0.9f * pulse, 18);
+            } else if (hungry) {
+                Gdx.gl.glLineWidth(1.8f);
+                shapes.setColor(0.90f, 0.35f, 0.22f, 0.72f * alpha);
+                shapes.circle(px, py, r + 2.2f, 16);
+            }
+        }
+    }
+
+    /** A short expanding ring where fresh big news happened (line pass): the map answers the chronicle. */
+    private void drawBurstRing() {
+        if (burstX < 0 || uiTime > burstUntil) return;
+        float cs = (float) (cellPx * zoom);
+        float t = 1f - Math.max(0f, Math.min(1f, (burstUntil - uiTime) / 2.4f));
+        float px = sx(burstX), py = sy(burstY);
+        Gdx.gl.glLineWidth(2.4f);
+        shapes.setColor(burstColor[0], burstColor[1], burstColor[2], 0.90f * (1f - t));
+        shapes.circle(px, py, cs * (0.5f + 2.2f * t), 30);
+        Gdx.gl.glLineWidth(1.6f);
+        shapes.setColor(burstColor[0], burstColor[1], burstColor[2], 0.55f * (1f - t));
+        shapes.circle(px, py, cs * (0.3f + 1.3f * t), 26);
+    }
+
+    /** A pulsing ring on the spot where the player jumped from the chronicle (line pass). */
+    private void drawPingRing() {
+        if (pingX < 0 || uiTime > pingUntil) return;
+        float cs = (float) (cellPx * zoom);
+        float px = sx(pingX), py = sy(pingY);
+        float t = 1f - Math.max(0f, Math.min(1f, (pingUntil - uiTime) / 2.6f));
+        Gdx.gl.glLineWidth(2.6f);
+        shapes.setColor(GOLD[0], GOLD[1], GOLD[2], 0.95f * (1f - t));
+        shapes.circle(px, py, cs * (0.6f + 1.6f * t), 30);
+        Gdx.gl.glLineWidth(1.8f);
+        shapes.setColor(PRIMARY[0], PRIMARY[1], PRIMARY[2], 0.75f * (1f - t));
+        shapes.circle(px, py, cs * (0.3f + 1.0f * t), 26);
     }
 
     private void agentColor(Agent a, float[] out) {
@@ -2199,6 +2374,28 @@ public final class SimApp extends ApplicationAdapter {
             }
         }
         out[0] = c[0]; out[1] = c[1]; out[2] = c[2];
+    }
+
+    private static final float[][] CONFETTI_COLORS = {
+            {0.94f, 0.45f, 0.55f}, {0.98f, 0.78f, 0.32f}, {0.30f, 0.66f, 0.72f}, {0.50f, 0.62f, 0.90f}, {0.60f, 0.78f, 0.48f}
+    };
+
+    /** Festival days (scheduled or called by the player): coloured confetti drifts down over the town. */
+    private void drawFestivalOverlay() {
+        if (!sim.isFestivalToday()) return;
+        int n = 110;
+        for (int i = 0; i < n; i++) {
+            float hx = hash01(i, 41, 11), hy = hash01(i, 43, 13);
+            float speed = 46f + 50f * hx;
+            float fall = (float) ((elapsed * speed + hy * 1300f) % (h + 40f));
+            float x = hx * (w + 40f) - 20f + (float) Math.sin(elapsed * 1.3f + i * 1.9f) * 26f;
+            float y = h - fall;
+            float[] c = CONFETTI_COLORS[i % CONFETTI_COLORS.length];
+            float rot = (elapsed * 120f + i * 47f) % 360f;
+            // the confetti dims with the daylight like everything else on the map, so a festival night stays a night
+            shapes.setColor(c[0] * (0.45f + 0.55f * ambR), c[1] * (0.45f + 0.55f * ambG), c[2] * (0.45f + 0.55f * ambB), 0.90f);
+            shapes.rect(x, y, 2f, 3f, 7.6f, 5.0f, 1f, 1f, rot);
+        }
     }
 
     /** Screen-space precipitation: rain streaks, storm drops (with a soft flash now and then) and snowflakes. */
@@ -2539,6 +2736,29 @@ public final class SimApp extends ApplicationAdapter {
         shapes.circle(cx, cy, 5.8f, 16);
     }
 
+    /** A ring sample on a HUD card (outer disc + inner cut-out in the card colour). */
+    private void drawLegendRing(float cx, float cy, float rOuter, float rInner, float[] c) {
+        shapes.setColor(c[0], c[1], c[2], 1f);
+        shapes.circle(cx, cy, rOuter, 18);
+        shapes.setColor(SURFACE[0], SURFACE[1], SURFACE[2], 1f);
+        shapes.circle(cx, cy, rInner, 18);
+    }
+
+    /** A small heart built from two circles and a triangle (newlyweds on the map). */
+    private void drawHeartShape(float cx, float cy, float s, float[] c, float alpha) {
+        shapes.setColor(c[0], c[1], c[2], alpha);
+        shapes.circle(cx - s * 0.48f, cy + s * 0.28f, s * 0.55f, 12);
+        shapes.circle(cx + s * 0.48f, cy + s * 0.28f, s * 0.55f, 12);
+        shapes.triangle(cx - s * 0.99f, cy + s * 0.16f, cx + s * 0.99f, cy + s * 0.16f, cx, cy - s * 1.05f);
+    }
+
+    /** A tiny four-point spark of contentment. */
+    private void drawSpark(float cx, float cy, float len, float thick, float alpha) {
+        shapes.setColor(1.0f, 0.84f, 0.40f, alpha);
+        shapes.rect(cx - len, cy - thick * 0.5f, len * 2f, thick);
+        shapes.rect(cx - thick * 0.5f, cy - len, thick, len * 2f);
+    }
+
     private void divider(float x, float y, float ww) {
         shapes.setColor(OUTLINE[0], OUTLINE[1], OUTLINE[2], 0.26f);
         shapes.rect(x, y, ww, 1.2f);
@@ -2582,6 +2802,7 @@ public final class SimApp extends ApplicationAdapter {
             cardExpanded = true;      // the expanded card returns after its chart has folded back into it
         }
         upravaAnim = approach(upravaAnim, upravaExpanded ? 1f : 0f, dt / 0.22f);
+        chronAnim = approach(chronAnim, chronExpanded ? 1f : 0f, dt / 0.22f);
     }
 
     private boolean summarySheetVisible() { return summaryAnim > 0.0001f; }
@@ -2637,7 +2858,8 @@ public final class SimApp extends ApplicationAdapter {
     private float chartTop2() { return compactCardY() - HANDLE_SHORT - 8f; }
     /** Height of the wing in the current form: the summary's visual height, capped so the card chart fits the window. */
     private float chartHNow() {
-        if (chartOrigin == 2) return Math.max(220f, Math.min(sumHNow(), chartTop2() - 44f));
+        // leave room under the card's chart for its caption and for the chronicle ticker at the bottom edge
+        if (chartOrigin == 2) return Math.max(220f, Math.min(sumHNow(), chartTop2() - 104f));
         return sumHNow();
     }
     private float chartXNow() {
@@ -2668,11 +2890,169 @@ public final class SimApp extends ApplicationAdapter {
     private float upravaY() { return upravaYFull() - (1f - slideEase(upravaAnim)) * (UPRAVA_H + upravaYFull() + 10f); }
     private float upravaXNow() { return 16f; }
 
+    // --- bottom centre: the chronicle ticker sits between the Uprava and Legend pills; its sheet rises above it
+    private float chronPillW() {
+        float avail = legendPillX() - (upravaPillX() + UPRAVA_PILL_W) - 28f;
+        return Math.max(300f, Math.min(780f, avail));
+    }
+    private float chronPillX() { return (upravaPillX() + UPRAVA_PILL_W + legendPillX()) * 0.5f - chronPillW() * 0.5f; }
+    private float chronPillY() { return CONTROLS_Y; }
+    private float chronXNow() {
+        float x = chronPillX() + (chronPillW() - CHRON_W) * 0.5f;
+        return Math.max(8f, Math.min(w - CHRON_W - 8f, x));
+    }
+    private float chronYFull() { return CONTROLS_Y + PILL_H + SHEET_GAP; }
+    private float chronYNow() { return chronYFull() - (1f - slideEase(chronAnim)) * (CHRON_H + chronYFull() + 10f); }
+    private boolean chronSheetVisible() { return chronAnim > 0.0001f; }
+
     // --- vertical speed rail on the right edge (pause at the bottom, the fastest preset at the top)
     private float speedX() { return w - SPEED_W - 12f; }
     private float speedY() { return h - TOPBAR_H - SPEED_H - 10f; }
     /** y of the i-th speed stop: pause at the bottom, the fastest preset at the top. */
     private float speedStopY(int i) { return speedY() + 40f + i * (SPEED_H - 80f) / (SPEED_STOPS - 1); }
+
+    // =====================================================================
+    // Chronicle ticker, agenda and town rating
+    // =====================================================================
+
+    /** Layout of the chronicle sheet rows, the ticker line and its grab handle (once per frame, before shapes). */
+    private void layoutChronicle() {
+        refreshTicker();
+        // fresh big news with a place on the map: a short burst ring marks where it happened
+        Simulation.ChronicleEvent fresh = sim.chronicle.peekLast();
+        if (fresh != null && fresh.seq > burstSeenSeq) {
+            if (burstSeenSeq >= 0) {
+                for (Simulation.ChronicleEvent ev : sim.chronicle) {
+                    if (ev.seq > burstSeenSeq && ev.tier >= 2 && ev.x >= 0) {
+                        burstX = ev.x; burstY = ev.y; burstUntil = uiTime + 2.4f;
+                        float[] bc = chronicleColor(ev.kind);
+                        burstColor = new float[]{bc[0], bc[1], bc[2]};
+                    }
+                }
+            }
+            burstSeenSeq = fresh.seq;
+        }
+        chronShown.clear();
+        var it = sim.chronicle.descendingIterator();
+        while (it.hasNext() && chronShown.size() < CHRON_ROWS) chronShown.add(it.next());
+        chronRowCount = chronShown.size();
+        float cxP = chronXNow(), top = chronYNow() + CHRON_H - 226f;
+        for (int i = 0; i < chronRowCount; i++) {
+            chronRowX[i] = cxP + 16f;
+            chronRowY[i] = top - (i + 1) * 26f + 1f;
+            chronRowW[i] = CHRON_W - 32f;
+            chronRowH[i] = 25f;
+        }
+        chronCollapseX = cxP + (CHRON_W - HANDLE_LONG) * 0.5f;
+        chronCollapseY = chronYNow() + CHRON_H - 20f;
+        if (pingX >= 0 && uiTime > pingUntil) { pingX = -1; pingY = -1; }
+    }
+
+    /** Colour of the chronicle dot by the kind of news. */
+    private static float[] chronicleColor(String kind) {
+        if (kind == null) return OUTLINE;
+        return switch (kind) {
+            case "riot", "crackdown", "war" -> new float[]{0.72f, 0.09f, 0.18f};
+            case "concession", "dole", "sekvestr" -> new float[]{0.85f, 0.45f, 0.12f};
+            case "wedding" -> new float[]{0.86f, 0.25f, 0.42f};
+            case "festival", "goal" -> GOLD;
+            case "build", "council", "order", "road", "district", "split", "peace", "advice" -> PRIMARY;
+            case "newcomer" -> new float[]{0.26f, 0.42f, 0.72f};
+            default -> OUTLINE;
+        };
+    }
+
+    private String shortDate(int day) {
+        int doy = Math.max(0, day) % params.sim.daysPerYear;
+        int mon = Math.min(11, Math.max(0, doy / 30));
+        return (doy % 30 + 1) + " " + MONTHS_SHORT[mon];
+    }
+
+    private void setTicker(Simulation.ChronicleEvent ev) {
+        tickerKind = ev.kind; tickerTier = ev.tier; tickerText = ev.text; tickerDate = shortDate(ev.day); tickerSeq = ev.seq;
+    }
+
+    /**
+     * Picks what the bottom ticker shows: the newest news, but big news (tier 2) is held longer and may interrupt
+     * ordinary lines; on quiet days the ticker alternates between the latest event and a piece of advice.
+     */
+    private void refreshTicker() {
+        Simulation.ChronicleEvent newest = sim.chronicle.peekLast();
+        if (newest == null) {
+            String adv = adviceNow();
+            tickerAdvice = true;
+            tickerKind = "advice"; tickerTier = 1; tickerDate = ""; tickerSeq = 0;
+            tickerText = adv != null ? adv : "Городок просыпается: жители идут на работу и на площадь";
+            return;
+        }
+        if (tickerSeq < 0) {
+            setTicker(newest);
+            tickerAdvice = false;
+            tickerSince = uiTime;
+            return;
+        }
+        if (newest.seq > tickerSeq) {
+            Simulation.ChronicleEvent big = null;
+            for (Simulation.ChronicleEvent ev : sim.chronicle) if (ev.seq > tickerSeq && ev.tier >= 2) big = ev;
+            Simulation.ChronicleEvent cand = big != null ? big : newest;
+            float age = uiTime - tickerSince;
+            float minShow = tickerTier >= 2 && !tickerAdvice ? 2.4f : 1.4f;
+            if (cand.tier >= 2 && (tickerAdvice || tickerTier < 2)) minShow = 0.8f;
+            if (age >= minShow) {
+                setTicker(cand);
+                tickerAdvice = false;
+                tickerSince = uiTime;
+            }
+            return;
+        }
+        // no fresh news: after a few quiet seconds show a piece of advice, then return to the latest line
+        if (!tickerAdvice && uiTime - tickerSince > 5.0f) {
+            String adv = adviceNow();
+            if (adv != null) {
+                tickerAdvice = true;
+                tickerKind = "advice"; tickerTier = 1; tickerText = adv; tickerDate = ""; tickerSince = uiTime;
+            }
+        } else if (tickerAdvice && uiTime - tickerSince > 6.5f) {
+            tickerAdvice = false;
+            setTicker(newest);
+            tickerSince = uiTime;
+        }
+    }
+
+    /** One contextual hint for the player, chosen from what the town needs most right now (null = nothing to say). */
+    private String adviceNow() {
+        if (aliveCount() == 0) return null;
+        if (sim.rioting) return "Бунт на площади! Откройте управу и выдайте хлебную выдачу — она гасит смуту";
+        if (sim.sekvestr) return "Секвестр: казна в долгу. Поднимите налог в управе или перестаньте заказывать стройки";
+        double thr = params.unrest.riotThreshold;
+        if (sim.unrest >= thr - 15.0) {
+            return "Смута " + Math.round(sim.unrest) + " из " + Math.round(thr) + " — до бунта недалеко. Снизьте налог или выдайте хлеб";
+        }
+        double sat = 0, griev = 0; int pop = 0;
+        for (int i = 0; i < sim.agents.size(); i++) {
+            Agent a = sim.agents.get(i);
+            if (!a.alive) continue;
+            sat += a.satiety; griev += a.grievance; pop++;
+        }
+        if (pop > 0 && sat / pop < 52.0) return "Жители недоедают: закажите лавку или выдайте хлебную выдачу";
+        if (pop > 0 && griev / pop > 14.0) return "Обида копится: снизьте налог, устройте праздник или выдайте хлеб";
+        if (sim.treasury < -1500.0 && sim.orders.isEmpty()) return "Казна в минусе: поднимите налог на 1–2% — или включите «Город строит сам»";
+        if (!sim.goals.isEmpty()) {
+            Simulation.Goal g = sim.goals.get(0);
+            return "Повестка управы: «" + g.text + "» — " + Math.round(sim.goalProgress(g) * 100.0) + "%, " + g.rewardText();
+        }
+        return "Заказывайте лавки, школы и фонари в управе; меняйте налог под казну — и следите за хроникой";
+    }
+
+    /** A click on a news row: the camera moves to the place of the event, a pulsing ping marks it, the sheet folds. */
+    private void focusOnEvent(Simulation.ChronicleEvent ev) {
+        if (ev.x < 0 || ev.y < 0) return;
+        camX = ev.x; camY = ev.y;
+        zoom = Math.max(zoom, 1.8);
+        clampCamera();
+        pingX = ev.x; pingY = ev.y; pingUntil = uiTime + 2.6f;
+        chronExpanded = false;
+    }
 
     private void layoutTopBar() {
         // simulated time with seconds: the sub-tick progress fills the gap between 10-minute ticks
@@ -2692,6 +3072,17 @@ public final class SimApp extends ApplicationAdapter {
         addChip(String.format(Locale.ROOT, "%02d:%02d:%02d · %s", hour, minute, second, periodName(hour)), 0, x);
         if (chipCount > 0) x = chipX[chipCount - 1] + chipW[chipCount - 1] + 8f;
         addChip(sim.weather.label, 1, x);
+        if (chipCount > 0) x = chipX[chipCount - 1] + chipW[chipCount - 1] + 8f;
+        // town rating (0..5): the text lives in the chip, the five pips are drawn right after it in the shapes pass
+        ratingChipX = 0f; ratingChipW = 0f;
+        String ratingText = "Оценка " + String.format(Locale.ROOT, "%.1f", sim.townRating());
+        glyphs.setText(fontMedium, ratingText);
+        float rw = glyphs.width + 26f + 8f + 5f * RATING_PIP_STEP;
+        if (chipCount < MAX_CHIPS && x + rw <= w - 12f) {
+            ratingChipX = x; ratingChipW = rw;
+            chipX[chipCount] = x; chipW[chipCount] = rw; chipText[chipCount] = ratingText; chipStyle[chipCount] = 3;
+            chipCount++;
+        }
 
         glyphs.setText(fontSmall, HINT);
         float hintW = glyphs.width;
@@ -3062,11 +3453,17 @@ public final class SimApp extends ApplicationAdapter {
             drawLegendDot(c2 + 7f, row0 - 26f, COL_CASHIER);
             drawLegendDot(c2 + 7f, row0 - 49f, COL_FARM);
             drawLegendDot(c2 + 7f, row0 - 72f, COL_HUNGRY);
-            divider(lxP + 18f, lyP + 152f, LEGEND_W - 36f);
+            // moods: a red ring = aggrieved, a heart = newlyweds, a spark = content, a crimson ring = rioting
+            float my1 = lyP + LEGEND_H - 182f, my2 = lyP + LEGEND_H - 205f;
+            drawLegendRing(lx + 7f, my1, 5.8f, 3.3f, new float[]{0.80f, 0.20f, 0.16f});
+            drawHeartShape(c2 + 7f, my1, 4.0f, new float[]{0.86f, 0.25f, 0.42f}, 1f);
+            drawSpark(lx + 7f, my2, 4.6f, 1.5f, 1f);
+            drawLegendRing(c2 + 7f, my2, 5.8f, 3.3f, new float[]{0.62f, 0.05f, 0.12f});
+            divider(lxP + 18f, lyP + LEGEND_H - 220f, LEGEND_W - 36f);
             float[] mapColX = {lxP + 18f, lxP + 116f, lxP + 214f};
             for (int i = 0; i < MAP_LEGEND_LABELS.length; i++) {
                 int row = i / 3, col = i % 3;
-                drawMapIcon(i, mapColX[col], lyP + 108f - row * 23f - 11f);
+                drawMapIcon(i, mapColX[col], lyP + LEGEND_H - 262f - row * 23f - 11f);
             }
             drawHandle(legendHandleX, legendHandleY, HANDLE_LONG, HANDLE_SHORT, 1, legendHandleHover);
         }
@@ -3082,6 +3479,58 @@ public final class SimApp extends ApplicationAdapter {
             drawLegendDot(px + 36f, dy, COL_IDLE);
             drawLegendDot(px + 48f, dy, COL_FARM);
             drawLegendDot(px + 60f, dy, COL_EAT);
+        }
+
+        // ---- chronicle + agenda sheet (bottom centre): rises from the bottom edge behind its ticker pill
+        if (chronSheetVisible()) {
+            float cxP = chronXNow(), cyP = chronYNow();
+            card(cxP, cyP, CHRON_W, CHRON_H);
+            float bx = cxP + 20f, bw = CHRON_W - 40f;
+            for (int i = 0; i < sim.goals.size() && i < 3; i++) {
+                Simulation.Goal g = sim.goals.get(i);
+                float barY = cyP + CHRON_H - 102f - i * 40f;
+                shapes.setColor(SURFACE_HIGH[0], SURFACE_HIGH[1], SURFACE_HIGH[2], 1f);
+                roundRect(bx, barY, bw, 7f, 3.5f);
+                float pr = (float) sim.goalProgress(g);
+                if (pr > 0.005f) {
+                    boolean done = pr >= 0.999f;
+                    shapes.setColor(done ? IC_GREEN[0] : PRIMARY[0], done ? IC_GREEN[1] : PRIMARY[1],
+                            done ? IC_GREEN[2] : PRIMARY[2], 1f);
+                    roundRect(bx, barY, Math.max(7f, bw * Math.max(0.015f, Math.min(1f, pr))), 7f, 3.5f);
+                }
+            }
+            divider(cxP + 20f, cyP + CHRON_H - 196f, CHRON_W - 40f);
+            for (int i = 0; i < chronRowCount; i++) {
+                Simulation.ChronicleEvent ev = chronShown.get(i);
+                if (i == chronHoverRow) {
+                    shapes.setColor(SURFACE_HIGH[0], SURFACE_HIGH[1], SURFACE_HIGH[2], 1f);
+                    roundRect(chronRowX[i], chronRowY[i], chronRowW[i], chronRowH[i], 10f);
+                }
+                float[] kc = chronicleColor(ev.kind);
+                shapes.setColor(kc[0], kc[1], kc[2], 1f);
+                shapes.circle(cxP + 82f, chronRowY[i] + chronRowH[i] * 0.5f, 4.2f, 12);
+            }
+            drawHandle(chronCollapseX, chronCollapseY, HANDLE_LONG, HANDLE_SHORT, 1, chronCollapseHover);
+        }
+        // ---- ticker pill (always visible, stays on top of the rising sheet)
+        {
+            float px = chronPillX(), py = chronPillY(), pw = chronPillW();
+            boolean urgent = !tickerAdvice && tickerTier >= 2 && uiTime - tickerSince < 3.0f;
+            if (urgent || chronPillHover || chronExpanded) {
+                float[] rc = urgent ? GOLD : PRIMARY;
+                shapes.setColor(rc[0], rc[1], rc[2], 1f);
+                roundRect(px - 1.6f, py - 1.6f, pw + 3.2f, PILL_H + 3.2f, CARD_R + 1.6f);
+            }
+            card(px, py, pw, PILL_H);
+            float[] dc = tickerAdvice ? PRIMARY : chronicleColor(tickerKind);
+            float pulse = urgent ? 0.5f + 0.5f * (float) Math.sin(uiTime * 9f) : 0f;
+            float dotR = 7f + (urgent ? 1.2f * pulse : 0f);
+            if (urgent) {
+                shapes.setColor(GOLD[0], GOLD[1], GOLD[2], 0.22f + 0.25f * pulse);
+                shapes.circle(px + 25f, py + PILL_H * 0.5f, dotR + 5.0f + 1.5f * pulse, 20);
+            }
+            shapes.setColor(dc[0], dc[1], dc[2], 1f);
+            shapes.circle(px + 25f, py + PILL_H * 0.5f, dotR, 18);
         }
 
         // ---- vertical speed rail on the right edge: pause at the bottom, the fastest preset at the top
@@ -3184,10 +3633,28 @@ public final class SimApp extends ApplicationAdapter {
             float[] bg = switch (chipStyle[i]) {
                 case 1 -> weatherContainer(sim.weather);
                 case 2 -> SECONDARY_CONTAINER;
+                case 3 -> RATING_CONTAINER;
                 default -> SURFACE_HIGH;
             };
             shapes.setColor(bg[0], bg[1], bg[2], 1f);
             roundRect(chipX[i], chipY, chipW[i], chipH, chipH * 0.5f);
+        }
+        // town rating pips inside its chip: five little stars filled to the current rating (half star = partial fill)
+        if (ratingChipW > 0f) {
+            float rating = (float) sim.townRating();
+            float pipsX = ratingChipX + ratingChipW - 13f - 5f * RATING_PIP_STEP + RATING_PIP_STEP * 0.5f;
+            float cy = chipY + chipH * 0.5f;
+            for (int i = 0; i < 5; i++) {
+                float px = pipsX + i * RATING_PIP_STEP;
+                shapes.setColor(OUTLINE[0], OUTLINE[1], OUTLINE[2], 0.32f);
+                shapes.circle(px, cy, RATING_PIP_R, 12);
+                float fill = Math.max(0f, Math.min(1f, rating - i));
+                if (fill > 0.03f) {
+                    shapes.setColor(GOLD[0], GOLD[1], GOLD[2], 1f);
+                    if (fill >= 0.97f) shapes.circle(px, cy, RATING_PIP_R, 12);
+                    else shapes.circle(px - RATING_PIP_R * (1f - fill), cy, RATING_PIP_R * Math.max(0.55f, fill), 12);
+                }
+            }
         }
 
         // ---- floating tooltip (rail tiles, legend pill, uprava, chart flyout)
@@ -3527,12 +3994,97 @@ public final class SimApp extends ApplicationAdapter {
             fontSmall.draw(batch, "работает", c2 + 19f, row0 - 46f);
             fontSmall.draw(batch, "голоден", c2 + 19f, row0 - 69f);
             fontMedium.setColor(INK_SOFT[0], INK_SOFT[1], INK_SOFT[2], 1f);
-            fontMedium.draw(batch, "Карта", lx, lyPanel + 134f);
+            fontMedium.draw(batch, "Настроения", lx, lyPanel + LEGEND_H - 160f);
+            fontSmall.setColor(INK[0], INK[1], INK[2], 1f);
+            float my1 = lyPanel + LEGEND_H - 182f, my2 = lyPanel + LEGEND_H - 205f;
+            fontSmall.draw(batch, "обижен · кольцо", lx + 19f, my1 + 5f);
+            fontSmall.draw(batch, "доволен · искра", lx + 19f, my2 + 5f);
+            fontSmall.draw(batch, "молодожёны", c2 + 19f, my1 + 5f);
+            fontSmall.draw(batch, "бунтует · кольцо", c2 + 19f, my2 + 5f);
+            fontMedium.setColor(INK_SOFT[0], INK_SOFT[1], INK_SOFT[2], 1f);
+            fontMedium.draw(batch, "Карта", lx, lyPanel + LEGEND_H - 238f);
             fontSmall.setColor(INK[0], INK[1], INK[2], 1f);
             float[] mapColX = {lx, lx + 98f, lx + 196f};
             for (int i = 0; i < MAP_LEGEND_LABELS.length; i++) {
                 int row = i / 3, col = i % 3;
-                fontSmall.draw(batch, MAP_LEGEND_LABELS[i], mapColX[col] + 19f, lyPanel + 108f - row * 23f);
+                fontSmall.draw(batch, MAP_LEGEND_LABELS[i], mapColX[col] + 19f, lyPanel + LEGEND_H - 262f - row * 23f);
+            }
+            scissorBase();
+        }
+
+        // ---- chronicle ticker + its rising sheet (bottom centre): agenda first, then the news feed
+        {
+            float px = chronPillX(), py = chronPillY(), pw = chronPillW();
+            boolean urgent = !tickerAdvice && tickerTier >= 2 && uiTime - tickerSince < 3.0f;
+            String label = tickerAdvice ? "Совет" : "Хроника";
+            fontName.setColor(INK[0], INK[1], INK[2], 1f);
+            fontName.draw(batch, label, px + 38f, py + 29.5f);
+            glyphs.setText(fontName, label);
+            float textLeft = px + 38f + glyphs.width + 20f;
+            String line = tickerAdvice ? tickerText : (tickerDate.isEmpty() ? tickerText : tickerDate + " · " + tickerText);
+            float avail = pw - (textLeft - px) - 16f;
+            if (urgent) {
+                line = fit(fontMedium, line, avail);
+                fontMedium.setColor(INK[0], INK[1], INK[2], 1f);
+                fontMedium.draw(batch, line, textLeft, py + 29.5f);
+            } else {
+                line = fit(fontSmall, line, avail);
+                if (tickerAdvice) fontSmall.setColor(PRIMARY[0], PRIMARY[1], PRIMARY[2], 0.95f);
+                else fontSmall.setColor(INK[0], INK[1], INK[2], 0.92f);
+                fontSmall.draw(batch, line, textLeft, py + 28.5f);
+            }
+        }
+        if (chronSheetVisible()) {
+            scissorOn(0f, chronPillY() + PILL_H, w, h);
+            float cxP = chronXNow(), cyP = chronYNow(), top = cyP + CHRON_H;
+            fontName.setColor(INK[0], INK[1], INK[2], 1f);
+            fontName.draw(batch, "Хроника", cxP + 20f, top - 18f);
+            String stats = "Оценка " + String.format(Locale.ROOT, "%.1f", sim.townRating()) + " · целей выполнено: " + sim.goalsDone;
+            fontSmall.setColor(INK_SOFT[0], INK_SOFT[1], INK_SOFT[2], 1f);
+            drawRight(fontSmall, stats, cxP + CHRON_W - 20f, top - 18f);
+            fontMedium.setColor(INK_SOFT[0], INK_SOFT[1], INK_SOFT[2], 1f);
+            fontMedium.draw(batch, "Повестка управы", cxP + 20f, top - 52f);
+            int goalsShown = Math.min(3, sim.goals.size());
+            for (int i = 0; i < goalsShown; i++) {
+                Simulation.Goal g = sim.goals.get(i);
+                float yb = top - 84f - i * 40f;
+                String pct = Math.round(sim.goalProgress(g) * 100.0) + "%";
+                glyphs.setText(fontMedium, pct);
+                float pctW = glyphs.width;
+                fontMedium.setColor(PRIMARY[0], PRIMARY[1], PRIMARY[2], 1f);
+                fontMedium.draw(batch, pct, cxP + CHRON_W - 20f - pctW, yb);
+                String reward = g.rewardText();
+                glyphs.setText(fontSmall, reward);
+                float rewardW = glyphs.width;
+                fontSmall.setColor(INK_SOFT[0], INK_SOFT[1], INK_SOFT[2], 0.95f);
+                fontSmall.draw(batch, reward, cxP + CHRON_W - 20f - pctW - 14f - rewardW, yb - 1f);
+                float maxText = CHRON_W - 40f - pctW - 14f - rewardW - 18f;
+                String gt = fit(fontMedium, g.text, maxText);
+                fontMedium.setColor(INK[0], INK[1], INK[2], 1f);
+                fontMedium.draw(batch, gt, cxP + 20f, yb);
+            }
+            if (goalsShown == 0) {
+                fontSmall.setColor(INK_SOFT[0], INK_SOFT[1], INK_SOFT[2], 0.9f);
+                fontSmall.draw(batch, "Повестка пуста — управа подберёт новые цели", cxP + 20f, top - 84f);
+            }
+            fontMedium.setColor(INK_SOFT[0], INK_SOFT[1], INK_SOFT[2], 1f);
+            fontMedium.draw(batch, "Лента событий", cxP + 20f, top - 216f);
+            if (chronRowCount > 0) {
+                fontSmall.setColor(INK_SOFT[0], INK_SOFT[1], INK_SOFT[2], 0.85f);
+                drawRight(fontSmall, "клик по событию — показать место", cxP + CHRON_W - 20f, top - 216f);
+            } else {
+                fontSmall.setColor(INK_SOFT[0], INK_SOFT[1], INK_SOFT[2], 0.9f);
+                fontSmall.draw(batch, "Пока тихо: новости появятся, как только в городке что-то случится", cxP + 20f, top - 234f);
+            }
+            for (int i = 0; i < chronRowCount; i++) {
+                Simulation.ChronicleEvent ev = chronShown.get(i);
+                float by = chronRowY[i] + 17.5f;
+                fontSmall.setColor(INK_SOFT[0], INK_SOFT[1], INK_SOFT[2], 1f);
+                fontSmall.draw(batch, shortDate(ev.day), cxP + 26f, by);
+                String txt = fit(fontSmall, ev.text, CHRON_W - 20f - 84f - 26f);
+                if (i == chronHoverRow) fontSmall.setColor(PRIMARY[0], PRIMARY[1], PRIMARY[2], 1f);
+                else fontSmall.setColor(INK[0], INK[1], INK[2], 1f);
+                fontSmall.draw(batch, txt, cxP + 20f + 84f, by);
             }
             scissorBase();
         }
@@ -4940,6 +5492,8 @@ public final class SimApp extends ApplicationAdapter {
         upravaTaxPlusY = y + 8f;
         upravaDoleX = x + 200f;
         upravaDoleY = y + 7f;
+        upravaFestX = x + UPRAVA_W - 18f - UPRAVA_FEST_W;
+        upravaFestY = y + 7f;
         for (int i = 0; i < 5; i++) upravaQueueCounts[i] = 0;
         upravaQueueKindsCount = 0;
         upravaQueueExtra = 0;
@@ -5001,6 +5555,15 @@ public final class SimApp extends ApplicationAdapter {
             shapes.setColor(doleReady ? SURFACE_HIGH[0] : SURFACE[0], doleReady ? SURFACE_HIGH[1] : SURFACE[1],
                     doleReady ? SURFACE_HIGH[2] : SURFACE[2], 1f);
             roundRect(upravaDoleX, upravaDoleY, UPRAVA_DOLE_W, UPRAVA_DOLE_H, 14f);
+            // festival button (dimmed while it is on cooldown or the treasury cannot pay for it)
+            boolean festReady = sim.canHoldFestival();
+            if (upravaFestHover && festReady) {
+                shapes.setColor(HOVER_RING[0], HOVER_RING[1], HOVER_RING[2], 1f);
+                roundRect(upravaFestX - 1.6f, upravaFestY - 1.6f, UPRAVA_FEST_W + 3.2f, UPRAVA_FEST_H + 3.2f, 16.0f);
+            }
+            shapes.setColor(festReady ? SECONDARY_CONTAINER[0] : SURFACE[0], festReady ? SECONDARY_CONTAINER[1] : SURFACE[1],
+                    festReady ? SECONDARY_CONTAINER[2] : SURFACE[2], 1f);
+            roundRect(upravaFestX, upravaFestY, UPRAVA_FEST_W, UPRAVA_FEST_H, 14f);
             drawHandle(upravaCollapseX, upravaCollapseY, HANDLE_LONG, HANDLE_SHORT, 1, upravaCollapseHover);
             boolean on = sim.autoBuild;
             if (upravaToggleHover) {
@@ -5128,10 +5691,20 @@ public final class SimApp extends ApplicationAdapter {
                         : "Выдача будет через " + Math.max(1, params.unrest.manualDoleCooldownDays - (sim.currentDay() - sim.lastManualDoleDay)) + " дн.";
                 fontMedium.setColor(doleReady ? INK[0] : INK_SOFT[0], doleReady ? INK[1] : INK_SOFT[1], doleReady ? INK[2] : INK_SOFT[2], doleReady ? 1f : 0.75f);
                 drawCentered(fontMedium, doleText, upravaDoleX + UPRAVA_DOLE_W * 0.5f, py + 18.5f);
+                // festival button: cost, cooldown or lack of money
+                boolean festReady = sim.canHoldFestival();
+                String festText;
+                if (sim.festivalCooldownLeft() > 0) festText = "Праздник через " + sim.festivalCooldownLeft() + " дн.";
+                else if (sim.treasury < params.social.festivalCallCost) festText = "Праздник · нужно " + coins0(params.social.festivalCallCost);
+                else festText = "Праздник · " + coins0(params.social.festivalCallCost);
+                if (festReady) fontMedium.setColor(ON_SECONDARY_CONTAINER[0], ON_SECONDARY_CONTAINER[1], ON_SECONDARY_CONTAINER[2], 1f);
+                else fontMedium.setColor(INK_SOFT[0], INK_SOFT[1], INK_SOFT[2], 0.75f);
+                drawCentered(fontMedium, festText, upravaFestX + UPRAVA_FEST_W * 0.5f, py + 18.5f);
                 // town mood and austerity warning
                 String mood = "Смута " + Math.round(sim.unrest) + " · Накал " + Math.round(sim.factionTension)
                         + " · Драк " + sim.fights + " · Бунтов " + sim.riots;
                 if (sim.sekvestr) mood += " · СЕКВЕСТР";
+                mood = fit(fontSmall, mood, upravaFestX - 12f - (x + 476f));
                 fontSmall.setColor(sim.sekvestr ? IC_RED[0] : (sim.unrest >= params.unrest.riotThreshold - 15 ? IC_RED[0] : INK_SOFT[0]),
                         sim.sekvestr ? IC_RED[1] : (sim.unrest >= params.unrest.riotThreshold - 15 ? IC_RED[1] : INK_SOFT[1]),
                         sim.sekvestr ? IC_RED[2] : (sim.unrest >= params.unrest.riotThreshold - 15 ? IC_RED[2] : INK_SOFT[2]), 0.95f);
@@ -5180,17 +5753,30 @@ public final class SimApp extends ApplicationAdapter {
         cardHandleHover = false;
         sumTabHover = -1;
         infoTabHover = -1;
+        chronPillHover = false;
+        chronCollapseHover = false;
+        chronHoverRow = -1;
         upravaCollapseHover = false;
         upravaPillHover = false;
         upravaToggleHover = false;
         upravaTaxMinusHover = false;
         upravaTaxPlusHover = false;
         upravaDoleHover = false;
+        upravaFestHover = false;
         upravaOptHover = -1;
         upravaQueueHover = -1;
         chartFlyCollapseHover = false;
         chartFlyHoverIdx = -1;
         speedHoverStop = -1;
+
+        // ---- top-bar rating chip: what makes up the town's rating
+        if (ratingChipW > 0f && inRect(mx, my, ratingChipX, h - TOPBAR_H + 13f, ratingChipW, 28f)) {
+            tipText = "Оценка городка (0–5): доверие, сытость, низкая обида, спокойствие, казна, мир после бунта и благоустройство";
+            glyphs.setText(fontSmall, tipText);
+            float tw = glyphs.width + 28f;
+            tipX = Math.max(12f, Math.min(w - 12f - tw, ratingChipX + ratingChipW * 0.5f - tw * 0.5f));
+            tipY = h - TOPBAR_H - 40f;
+        }
 
         // ---- vertical speed rail (right edge): hovering a stop previews its full name
         if (inRect(mx, my, speedX() - 6f, speedY() - 6f, SPEED_W + 12f, SPEED_H + 12f)) {
@@ -5274,6 +5860,39 @@ public final class SimApp extends ApplicationAdapter {
             tipY = legendPillY() + PILL_H + 8f;
         }
 
+        // ---- chronicle ticker + sheet (bottom centre): pill tooltip, handle tooltip, news row hover
+        if (chronSheetVisible() && overHandle(mx, my, chronCollapseX, chronCollapseY, HANDLE_LONG, HANDLE_SHORT)) {
+            chronCollapseHover = true;
+            tipText = "Свернуть хронику";
+            glyphs.setText(fontSmall, tipText);
+            float tw = glyphs.width + 28f;
+            tipX = Math.max(12f, Math.min(w - 12f - tw, chronCollapseX + (HANDLE_LONG - tw) * 0.5f));
+            tipY = Math.min(h - 40f, chronCollapseY + HANDLE_SHORT + 6f);
+        } else if (inRect(mx, my, chronPillX(), chronPillY(), chronPillW(), PILL_H)) {
+            chronPillHover = true;
+            tipText = chronExpanded ? "Свернуть хронику и повестку" : "Хроника и повестка управы — последние события городка";
+            glyphs.setText(fontSmall, tipText);
+            float tw = glyphs.width + 28f;
+            tipX = Math.max(12f, Math.min(w - 12f - tw, chronPillX() + (chronPillW() - tw) * 0.5f));
+            tipY = chronExpanded ? Math.min(h - 40f, chronYNow() + CHRON_H + 8f) : chronPillY() + PILL_H + 8f;
+        }
+        if (chronSheetVisible()) {
+            for (int i = 0; i < chronRowCount; i++) {
+                if (inRect(mx, my, chronRowX[i], chronRowY[i], chronRowW[i], chronRowH[i])) {
+                    chronHoverRow = i;
+                    Simulation.ChronicleEvent ev = chronShown.get(i);
+                    if (ev.x >= 0 && !chronCollapseHover) {
+                        tipText = "Показать место на карте";
+                        glyphs.setText(fontSmall, tipText);
+                        float tw = glyphs.width + 28f;
+                        tipX = Math.max(12f, Math.min(w - 12f - tw, mx + 16f));
+                        tipY = Math.max(8f, chronRowY[i] - 34f);
+                    }
+                    break;
+                }
+            }
+        }
+
         // ---- uprava (bottom-left): the pill toggles the deck; inside the deck the controls get their tooltips
         if (inRect(mx, my, upravaPillX(), upravaPillY(), UPRAVA_PILL_W, PILL_H)) {
             upravaPillHover = true;
@@ -5289,6 +5908,7 @@ public final class SimApp extends ApplicationAdapter {
             upravaTaxMinusHover = inRect(mx, my, upravaTaxMinusX, upravaTaxMinusY, UPRAVA_BTN_S, UPRAVA_BTN_S);
             upravaTaxPlusHover = inRect(mx, my, upravaTaxPlusX, upravaTaxPlusY, UPRAVA_BTN_S, UPRAVA_BTN_S);
             upravaDoleHover = inRect(mx, my, upravaDoleX, upravaDoleY, UPRAVA_DOLE_W, UPRAVA_DOLE_H);
+            upravaFestHover = inRect(mx, my, upravaFestX, upravaFestY, UPRAVA_FEST_W, UPRAVA_FEST_H);
             for (int i = 0; i < UPRAVA_KINDS.length; i++) {
                 if (inRect(mx, my, upravaOptX[i], upravaOptY[i], UPRAVA_OPT_W, UPRAVA_OPT_H)) { upravaOptHover = i; break; }
             }
@@ -5306,6 +5926,13 @@ public final class SimApp extends ApplicationAdapter {
             else if (upravaDoleHover) tipText = sim.canDistributeBreadDole()
                     ? "Хлебная выдача: раздать по " + f1(params.unrest.riotDolePerResident) + " М каждому жителю из казны — обида и смута падают"
                     : "Хлебная выдача уже была недавно: повторить можно через " + Math.max(1, params.unrest.manualDoleCooldownDays - (sim.currentDay() - sim.lastManualDoleDay)) + " дн.";
+            else if (upravaFestHover) tipText = sim.festivalCooldownLeft() > 0
+                    ? "Праздник уже был недавно: повторить можно через " + sim.festivalCooldownLeft() + " дн."
+                    : (sim.treasury < params.social.festivalCallCost
+                            ? "Праздник стоит " + coins0(params.social.festivalCallCost) + " — в казне не хватает " + coins0(params.social.festivalCallCost - sim.treasury)
+                            : "Устроить праздник: доверие +" + f1(params.social.festivalCallTrustGain) + ", обида −" + f1(params.social.festivalCallGrievanceRelief)
+                                    + ", смута −" + Math.round(params.social.festivalCallUnrestRelief) + "; " + coins0(params.social.festivalCallCost)
+                                    + " из казны уйдут семьям на угощение");
             else if (upravaOptHover >= 0) tipText = "Заказать: " + UPRAVA_NAMES[upravaOptHover] + " · " + coins0(sim.publicWorkCost(UPRAVA_KINDS[upravaOptHover]));
             else if (upravaQueueHover >= 0) tipText = "Отменить последний заказ: " + upravaName(upravaQueueKinds[upravaQueueHover]);
             if (!tipText.isEmpty()) {

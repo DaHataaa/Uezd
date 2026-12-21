@@ -36,6 +36,8 @@ public final class Simulation {
     public final Params p;
     public final long seed;
     public final Rng rng;
+    /** Own random stream of the council's agenda: drawing goals never perturbs the town's main random sequence. */
+    private final Rng goalRng;
 
     public final int mapSize;
     public final double[] fertility;
@@ -122,6 +124,48 @@ public final class Simulation {
     /** Bread doles paid by the player from the Uprava deck (and the day of the last one). */
     public long manualDoles = 0;
     public int lastManualDoleDay = -1000;
+    /** Festivals called by the player from the Uprava deck: how many, what they cost, the last day and the celebrated day. */
+    public long festivalsCalled = 0;
+    public double festivalsSpent = 0;
+    public int lastPlayerFestivalDay = -1000;
+    private int festivalCelebratedDay = -1;
+    // --- the town chronicle (news for the player) and the council's agenda (goals)
+    /** One news item of the town chronicle. kind: wedding, birth? firm, council, school, shop, hospital, road, district,
+     *  newcomer, festival, riot, concession, crackdown, war, peace, split, fight, tax, order, dole, sekvestr, goal. */
+    public static final class ChronicleEvent {
+        public final long seq;
+        public final int day;
+        public final String kind;
+        public final int tier;          // 1 = ordinary news, 2 = big news (uprising, war, goal, dole...)
+        public final String text;
+        public final double x, y;       // map cell to look at (-1 = no place)
+        ChronicleEvent(long seq, int day, String kind, int tier, String text, double x, double y) {
+            this.seq = seq; this.day = day; this.kind = kind; this.tier = tier; this.text = text; this.x = x; this.y = y;
+        }
+    }
+    public static final int CHRONICLE_MAX = 80;
+    public final ArrayDeque<ChronicleEvent> chronicle = new ArrayDeque<>();
+    public long chronicleSeq = 0;
+    /** One goal of the council's agenda: reach target from the value at the day the goal was set. */
+    public static final class Goal {
+        public final int id;
+        public final String text;
+        public final String metric;
+        public final double from, target;
+        public final int rewardTrust, rewardGrievance;
+        public final int createdDay;
+        Goal(int id, String text, String metric, double from, double target, int rewardTrust, int rewardGrievance, int createdDay) {
+            this.id = id; this.text = text; this.metric = metric; this.from = from; this.target = target;
+            this.rewardTrust = rewardTrust; this.rewardGrievance = rewardGrievance; this.createdDay = createdDay;
+        }
+        public String rewardText() {
+            return "награда: доверие +" + rewardTrust + ", обида −" + rewardGrievance;
+        }
+    }
+    public final ArrayList<Goal> goals = new ArrayList<>();
+    private int goalSeq = 0;
+    public long goalsDone = 0;
+    private int roadMilestone = 10;
     public double taxesCollected = 0;
     public double allowancePaid = 0;
     /** Money the treasury paid outside the town for public works (materials and contractors): leaves the local economy. */
@@ -284,6 +328,7 @@ public final class Simulation {
         this.p = params;
         this.seed = seed;
         this.rng = new Rng(seed);
+        this.goalRng = new Rng(seed ^ 0x5DEECE66DL);
         this.autoBuild = p.town.autoBuild;
         this.effectiveTaxRate = p.fiscal.taxRate;
         this.autoTaxEnabled = p.fiscal.autoTax;
@@ -496,6 +541,7 @@ public final class Simulation {
         this.harvestShock = drawHarvestShock();
         this.tick = p.sim.startTickOfDay;
         this.weather = drawWeather(null);
+        refillGoals();
     }
 
     // =====================================================================
@@ -880,6 +926,8 @@ public final class Simulation {
         for (int i = 0; i < lots.size(); i++) next[oldLen + i] = lots.get(i);
         planLots = next;
         districtsFounded++;
+        chronicle("district", 2, "Заложен новый район: улица в " + len + " клеток и " + lots.size() + " участков",
+                bestX + 0.5, bestY + 0.5);
         return true;
     }
 
@@ -921,6 +969,10 @@ public final class Simulation {
             treasury -= cost;
             roadsSpent += cost;
             roadsPaved++;
+        }
+        if (roadsPaved >= roadMilestone) {
+            chronicle("road", 1, "Замощено уже " + roadsPaved + " клеток улиц", -1, -1);
+            roadMilestone = ((int) (roadsPaved / 10) + 1) * 10;
         }
     }
 
@@ -2621,6 +2673,8 @@ public final class Simulation {
      */
     private void societyStep() {
         var sp = p.society;
+        boolean wasSplit = factionTension >= sp.splitThreshold;
+        boolean wasCivilWar = civilWar;
         int adults = 0;
         int[] counts = new int[Faction.values().length];
         double[] eqS = new double[4], ordS = new double[4], trS = new double[4];
@@ -2719,6 +2773,10 @@ public final class Simulation {
             civilWarDays++;
             lastCivilWarDay = currentDay();
         }
+        if (!wasSplit && factionTension >= sp.splitThreshold) squareNews("split", 2, "Раскол в обществе: накал достиг порога");
+        else if (wasSplit && factionTension < sp.splitThreshold && !wasCivilWar) squareNews("split", 1, "Раскол пошёл на убыль");
+        if (civilWar && !wasCivilWar) squareNews("war", 2, "Междоусобица! Общества взялись за оружие");
+        else if (!civilWar && wasCivilWar) squareNews("peace", 1, "Междоусобица утихла — город выдохся");
     }
 
     /** The society an adult belongs to: the corner of the belief space his core convictions fit best. */
@@ -2816,10 +2874,12 @@ public final class Simulation {
         }
     }
 
-    /** True on the days of town festivals (social.festivalDays, day-of-year indices). */
+    /** True on the days of town festivals: the scheduled ones (social.festivalDays) or a festival the player called. */
     public boolean isFestivalToday() {
         var s = p.social;
-        if (!s.festivalsEnabled || s.festivalDays == null) return false;
+        if (!s.festivalsEnabled) return false;
+        if (currentDay() == lastPlayerFestivalDay) return true;
+        if (s.festivalDays == null) return false;
         int doy = dayOfYear();
         for (int d : s.festivalDays) if (d == doy) return true;
         return false;
@@ -2828,15 +2888,19 @@ public final class Simulation {
     /** Festivals: all residents get grievance relief and a little trust; the day is remembered (festivalsHeld). */
     private void festivalStep() {
         if (!isFestivalToday()) return;
+        if (festivalCelebratedDay == currentDay()) return; // the player already held it today (holdFestival)
         var s = p.social;
         festivalsHeld++;
         lastFestivalDay = currentDay();
+        festivalCelebratedDay = currentDay();
         for (int i = 0; i < agents.size(); i++) {
             Agent a = agents.get(i);
             if (!a.alive) continue;
             a.grievance = Math.max(0.0, a.grievance - s.festivalGrievanceRelief);
             a.trust = clamp(a.trust + s.festivalTrustGain, 0.0, 100.0);
         }
+        String fname = festivalsHeld % 2 == 1 ? "весенний праздник" : "праздник урожая";
+        squareNews("festival", 1, "Праздник в уезде: " + fname + " — обида −" + s.festivalGrievanceRelief + ", доверие +" + s.festivalTrustGain);
     }
 
     /**
@@ -2883,6 +2947,7 @@ public final class Simulation {
         }
         newcomerFamilies++;
         newcomers += n;
+        chronicle("newcomer", 1, "Пришлая семья (" + n + " чел.) поселилась в пустующем доме", hx, hy);
     }
 
     private Agent spawnNewcomer(Household hh, double hx, double hy, boolean male) {
@@ -3121,6 +3186,7 @@ public final class Simulation {
                 riots++;
                 riotStartDay = currentDay();
                 lastRiotDay = currentDay();
+                squareNews("riot", 2, "Восстание! Недовольные бросили работу и идут на площадь");
             }
             return;
         }
@@ -3168,11 +3234,13 @@ public final class Simulation {
         lastConcessionDay = currentDay();
         lastRiotOutcome = 1;
         rioting = false;
+        squareNews("concession", 2, "Управа уступила бунту: хлебные выдачи семьям на " + Math.round(total) + " М");
     }
 
     /** The council cracks down: rioters are aggrieved and lose trust, some are wounded or killed, unrest drops. */
     private void suppressRiot() {
         var up = p.unrest;
+        long deathsBefore = riotDeaths, injuriesBefore = riotInjuries;
         int n = agents.size();
         for (int i = 0; i < n; i++) {
             Agent a = agents.get(i);
@@ -3193,6 +3261,8 @@ public final class Simulation {
         lastSuppressedDay = currentDay();
         lastRiotOutcome = 2;
         rioting = false;
+        long d = riotDeaths - deathsBefore, inj = riotInjuries - injuriesBefore;
+        squareNews("crackdown", 2, "Бунт разогнан силой" + (inj + d > 0 ? ": раненых " + inj + ", погибших " + d : ""));
     }
 
     private void killAgent(Agent a, DeathCause cause) {
@@ -3418,8 +3488,10 @@ public final class Simulation {
         var f = p.fiscal;
         if (!sekvestr && treasury < f.sekvestrDebtLimit) {
             sekvestr = true;
+            squareNews("sekvestr", 2, "Секвестр! Казна в долгу: пособия и жалованье бюджетникам урезаны");
         } else if (sekvestr && treasury > f.sekvestrEndTreasury) {
             sekvestr = false;
+            squareNews("sekvestr", 1, "Секвестр отменён: казна расплатилась с долгами");
         }
         if (sekvestr) {
             sekvestrDays++;
@@ -3452,7 +3524,10 @@ public final class Simulation {
 
     /** The player sets the income tax rate; it is kept within sensible limits 0..50%. */
     public void setTaxRate(double rate) {
-        effectiveTaxRate = clamp(rate, 0.0, 0.5);
+        double next = clamp(rate, 0.0, 0.5);
+        if (Math.abs(next - effectiveTaxRate) < 1e-6) return;
+        effectiveTaxRate = next;
+        chronicleSameDay("tax", 1, "Управа (вы): подоходный налог — " + Math.round(effectiveTaxRate * 100) + "%");
     }
 
     public void setAutoTax(boolean on) {
@@ -3506,7 +3581,331 @@ public final class Simulation {
         unrest = Math.max(0.0, unrest - up.manualDoleUnrestRelief);
         manualDoles++;
         lastManualDoleDay = currentDay();
+        chronicle("dole", 2, "Управа (вы): хлебная выдача — " + Math.round(total) + " М на семьи" + (rioting ? " (во время бунта)" : ""),
+                mapSize / 2.0 + 0.5, mapSize / 2.0 + 0.5);
         return true;
+    }
+
+    /** How many days are left before the player can call the next festival (0 = ready). */
+    public int festivalCooldownLeft() {
+        return Math.max(0, p.social.festivalCallCooldownDays - (currentDay() - lastPlayerFestivalDay));
+    }
+
+    /** The player may call a festival today: festivals are on, the treasury can pay for it and the cooldown is over. */
+    public boolean canHoldFestival() {
+        var s = p.social;
+        return s.festivalsEnabled && festivalCooldownLeft() <= 0 && treasury >= s.festivalCallCost;
+    }
+
+    /**
+     * The player's own lever: a festival in the town square paid from the treasury (social.festivalCallCost).
+     * Everyone's grievance falls by festivalCallGrievanceRelief, trust rises by festivalCallTrustGain, unrest cools by
+     * festivalCallUnrestRelief; the whole day is a festival (confetti, hearts, news), then the cooldown runs.
+     */
+    public boolean holdFestival() {
+        if (!canHoldFestival()) return false;
+        var s = p.social;
+        treasury -= s.festivalCallCost;
+        festivalsSpent += s.festivalCallCost;
+        // the money goes to the families as treat money (it stays in the town and is spent in the shops)
+        int aliveHh = 0;
+        for (int h = 0; h < households.size(); h++) {
+            Household hh = households.get(h);
+            for (int k = 0; k < hh.members.size(); k++) {
+                if (agents.get(hh.members.get(k)).alive) { aliveHh++; break; }
+            }
+        }
+        if (aliveHh > 0) {
+            double per = s.festivalCallCost / aliveHh;
+            for (int h = 0; h < households.size(); h++) {
+                Household hh = households.get(h);
+                for (int k = 0; k < hh.members.size(); k++) {
+                    if (agents.get(hh.members.get(k)).alive) { hh.money += per; break; }
+                }
+            }
+        }
+        festivalsCalled++;
+        festivalsHeld++;
+        lastPlayerFestivalDay = currentDay();
+        lastFestivalDay = currentDay();
+        festivalCelebratedDay = currentDay();
+        for (int i = 0; i < agents.size(); i++) {
+            Agent a = agents.get(i);
+            if (!a.alive) continue;
+            a.grievance = Math.max(0.0, a.grievance - s.festivalCallGrievanceRelief);
+            a.trust = clamp(a.trust + s.festivalCallTrustGain, 0.0, 100.0);
+        }
+        unrest = Math.max(0.0, unrest - s.festivalCallUnrestRelief);
+        squareNews("festival", 2, "Управа (вы): праздник в уезде — обида −" + f1(s.festivalCallGrievanceRelief)
+                + ", доверие +" + f1(s.festivalCallTrustGain) + ", смута −" + Math.round(s.festivalCallUnrestRelief));
+        return true;
+    }
+
+    private static String f1(double v) {
+        return String.format(java.util.Locale.ROOT, "%.1f", v);
+    }
+
+    // =====================================================================
+    // Chronicle (town news), goals (the council's agenda) and the town rating
+    // =====================================================================
+
+    /** Adds a news item to the town chronicle (the last CHRONICLE_MAX items are kept). */
+    public void chronicle(String kind, int tier, String text, double x, double y) {
+        chronicle.addLast(new ChronicleEvent(++chronicleSeq, currentDay(), kind, tier, text, x, y));
+        while (chronicle.size() > CHRONICLE_MAX) chronicle.pollFirst();
+    }
+
+    /** Like chronicle(), but two news items of the same kind on the same day are merged into one (tax clicks etc.). */
+    private void chronicleSameDay(String kind, int tier, String text) {
+        ChronicleEvent last = chronicle.peekLast();
+        if (last != null && last.day == currentDay() && last.kind.equals(kind)) chronicle.pollLast();
+        chronicle(kind, tier, text, -1, -1);
+    }
+
+    private void squareNews(String kind, int tier, String text) {
+        chronicle(kind, tier, text, mapSize / 2.0 + 0.5, mapSize / 2.0 + 0.5);
+    }
+
+    /** The family name in the genitive ("семьи Колодцевой / Колодцева / Лугового"): news lines read naturally. */
+    private String householdSurname(int householdId) {
+        if (householdId < 0 || householdId >= households.size()) return "?";
+        Household hh = households.get(householdId);
+        Agent pick = null;
+        for (int k = 0; k < hh.members.size(); k++) {
+            Agent a = agents.get(hh.members.get(k));
+            if (!a.alive) continue;
+            if (pick == null) pick = a;
+            if (a.male) { pick = a; break; } // the masculine form of the family name is the base one
+        }
+        if (pick == null) return "неизвестной семьи";
+        String name = pick.name;
+        int sp = name.lastIndexOf(' ');
+        return genitiveSurname(sp >= 0 ? name.substring(sp + 1) : name, !pick.male);
+    }
+
+    /** Genitive of a town surname: Колодцев -> Колодцева, Колодцева -> Колодцевой, Луговой -> Лугового, Луговая -> Луговой. */
+    static String genitiveSurname(String surname, boolean female) {
+        if (surname == null || surname.isEmpty()) return "";
+        if (!female) {
+            if (surname.endsWith("ой") || surname.endsWith("ый") || surname.endsWith("ий")) {
+                return surname.substring(0, surname.length() - 2) + "ого";
+            }
+            return surname + "а"; // Колодцев -> Колодцева, Ткачёв -> Ткачёва
+        }
+        if (surname.endsWith("ая")) return surname.substring(0, surname.length() - 2) + "ой";
+        if (surname.endsWith("яя")) return surname.substring(0, surname.length() - 2) + "ей";
+        if (surname.endsWith("ова") || surname.endsWith("ева") || surname.endsWith("ёва")
+                || surname.endsWith("ина") || surname.endsWith("ына")) {
+            return surname.substring(0, surname.length() - 1) + "ой";
+        }
+        if (surname.endsWith("а")) {
+            char prev = surname.length() >= 2 ? Character.toLowerCase(surname.charAt(surname.length() - 2)) : ' ';
+            boolean sibilant = "гкхжчшщ".indexOf(prev) >= 0;
+            return surname.substring(0, surname.length() - 1) + (sibilant ? "и" : "ы");
+        }
+        if (surname.endsWith("я")) return surname.substring(0, surname.length() - 1) + "и";
+        return surname;
+    }
+
+    public static String kindLabel(Building.Type kind) {
+        if (kind == null) return "—";
+        return switch (kind) {
+            case SHOP -> "лавка";
+            case FARM -> "хутор";
+            case SCHOOL -> "школа";
+            case HOSPITAL -> "больница";
+            case TOWN_HALL -> "управа";
+            case HOUSE -> "дом";
+            case LAMP -> "фонарь";
+            case TREE -> "дерево";
+            default -> "стройка";
+        };
+    }
+
+    private int countBuilt(Building.Type type) {
+        int n = 0;
+        for (int i = 0; i < buildings.size(); i++) if (buildings.get(i).type == type) n++;
+        return n;
+    }
+
+    private int countPrivateFirms() {
+        int n = 0;
+        for (int i = 0; i < orgs.size(); i++) if (orgs.get(i).ownerHouseholdId >= 0) n++;
+        for (int i = 0; i < buildings.size(); i++) {
+            Building b = buildings.get(i);
+            if (b.type == Building.Type.CONSTRUCTION && b.plannedOwnerHouseholdId >= 0) n++;
+        }
+        return n;
+    }
+
+    private double meanTrustNow() {
+        double s = 0; int n = 0;
+        for (int i = 0; i < agents.size(); i++) { Agent a = agents.get(i); if (a.alive) { s += a.trust; n++; } }
+        return n > 0 ? s / n : 0;
+    }
+
+    private double meanSatietyNow() {
+        double s = 0; int n = 0;
+        for (int i = 0; i < agents.size(); i++) { Agent a = agents.get(i); if (a.alive) { s += a.satiety; n++; } }
+        return n > 0 ? s / n : 0;
+    }
+
+    private double meanGrievanceNow() {
+        double s = 0; int n = 0;
+        for (int i = 0; i < agents.size(); i++) { Agent a = agents.get(i); if (a.alive) { s += a.grievance; n++; } }
+        return n > 0 ? s / n : 0;
+    }
+
+    /** Current value of the measure a goal watches. */
+    public double goalValue(Goal g) {
+        return switch (g.metric) {
+            case "trust" -> meanTrustNow();
+            case "grievance" -> meanGrievanceNow();
+            case "satiety" -> meanSatietyNow();
+            case "treasury" -> treasury;
+            case "weddings" -> weddings;
+            case "firmsFounded" -> privateFirmsFounded;
+            case "schools" -> countBuilt(Building.Type.SCHOOL);
+            case "hospitals" -> countBuilt(Building.Type.HOSPITAL);
+            case "shops" -> countBuilt(Building.Type.SHOP);
+            case "roadsPaved" -> roadsPaved;
+            case "newcomers" -> newcomerFamilies;
+            case "festivalsCalled" -> festivalsCalled;
+            case "calm" -> currentDay() - Math.max(lastRiotDay, 0);
+            default -> 0;
+        };
+    }
+
+    /** Progress of a goal from 0 (just set) to 1 (reached). A setback (e.g. a new riot for a calm spell) drops it again. */
+    public double goalProgress(Goal g) {
+        double span = g.target - g.from;
+        if (Math.abs(span) < 1e-9) return 1.0;
+        return clamp((goalValue(g) - g.from) / span, 0.0, 1.0);
+    }
+
+    private static final class GCand {
+        final String text, metric;
+        final double from, target;
+        final int rt, rg;
+        GCand(String text, String metric, double from, double target, int rt, int rg) {
+            this.text = text; this.metric = metric; this.from = from; this.target = target; this.rt = rt; this.rg = rg;
+        }
+    }
+
+    private boolean goalMetricActive(String metric) {
+        for (int i = 0; i < goals.size(); i++) if (goals.get(i).metric.equals(metric)) return true;
+        return false;
+    }
+
+    /** A new goal that makes sense for the town right now (never two goals about the same measure). */
+    private Goal makeGoal() {
+        ArrayList<GCand> c = new ArrayList<>();
+        double mt = meanTrustNow(), ms = meanSatietyNow(), mg = meanGrievanceNow();
+        if (!goalMetricActive("trust") && mt < 78.0) {
+            double tgt = Math.min(84.0, Math.round(mt) + 6.0);
+            c.add(new GCand("Поднять доверие жителей до " + (int) tgt + "%", "trust", mt, tgt, 2, 1));
+        }
+        if (!goalMetricActive("grievance") && mg > 2.0) {
+            double tgt = Math.max(1.2, mg * 0.6);
+            c.add(new GCand("Снизить среднюю обиду до " + String.format(java.util.Locale.ROOT, "%.1f", tgt).replace('.', ','), "grievance", mg, tgt, 2, 1));
+        }
+        if (!goalMetricActive("treasury")) {
+            double tgt = Math.max(1500.0, Math.ceil((treasury + 2000.0) / 100.0) * 100.0);
+            c.add(new GCand("Накопить в казне " + (int) tgt + " М", "treasury", treasury, tgt, 1, 1));
+        }
+        if (!goalMetricActive("satiety") && ms < 79.0) {
+            double tgt = Math.min(83.0, Math.round(ms) + 3.0);
+            c.add(new GCand("Поднять сытость жителей до " + (int) tgt + "%", "satiety", ms, tgt, 2, 1));
+        }
+        if (!goalMetricActive("weddings")) {
+            c.add(new GCand("Сыграть 4 свадьбы", "weddings", weddings, weddings + 4, 2, 0));
+        }
+        if (!goalMetricActive("firmsFounded") && p.enterprise.enabled && countPrivateFirms() < p.enterprise.maxPrivateFirms) {
+            c.add(new GCand("Открыть новую частную фирму", "firmsFounded", privateFirmsFounded, privateFirmsFounded + 1, 1, 0));
+        }
+        int residents = 0, pupils = 0;
+        for (int i = 0; i < agents.size(); i++) {
+            Agent a = agents.get(i);
+            if (!a.alive) continue;
+            residents++;
+            if (a.age >= p.population.schoolAgeMin && a.age < p.population.workAge) pupils++;
+        }
+        int schools = countBuilt(Building.Type.SCHOOL), hospitals = countBuilt(Building.Type.HOSPITAL), shops = countBuilt(Building.Type.SHOP);
+        if (!goalMetricActive("schools") && p.town.civicEnabled && residents > 0 && pupils / (p.town.pupilsPerSchool * Math.max(1, schools)) > 0.9) {
+            c.add(new GCand("Построить новую школу", "schools", schools, schools + 1, 1, 1));
+        }
+        if (!goalMetricActive("hospitals") && p.town.civicEnabled && residents > 0 && residents / (p.town.residentsPerHospital * Math.max(1, hospitals)) > 0.95) {
+            c.add(new GCand("Построить новую больницу", "hospitals", hospitals, hospitals + 1, 1, 1));
+        }
+        if (!goalMetricActive("shops") && p.town.civicEnabled && residents > 0 && residents / (p.town.residentsPerShop * Math.max(1, shops)) > 1.0) {
+            c.add(new GCand("Открыть новую лавку", "shops", shops, shops + 1, 1, 1));
+        }
+        if (!goalMetricActive("roadsPaved") && p.expansion.roadsEnabled) {
+            c.add(new GCand("Замостить ещё 12 клеток улиц", "roadsPaved", roadsPaved, roadsPaved + 12, 1, 0));
+        }
+        if (!goalMetricActive("newcomers") && p.population.migrationEnabled) {
+            c.add(new GCand("Принять ещё 2 семьи переселенцев", "newcomers", newcomerFamilies, newcomerFamilies + 2, 1, 0));
+        }
+        if (!goalMetricActive("calm")) {
+            double calm = currentDay() - Math.max(lastRiotDay, 0);
+            c.add(new GCand("Прожить 240 дней без бунтов", "calm", calm, calm + 240, 2, 1));
+        }
+        if (!goalMetricActive("festivalsCalled") && p.social.festivalsEnabled) {
+            c.add(new GCand("Устроить праздник в уезде (управа)", "festivalsCalled", festivalsCalled, festivalsCalled + 1, 2, 0));
+        }
+        if (c.isEmpty()) return null;
+        GCand k = c.get(goalRng.nextInt(c.size()));
+        return new Goal(++goalSeq, k.text, k.metric, k.from, k.target, k.rt, k.rg, currentDay());
+    }
+
+    private void refillGoals() {
+        for (int guard = 0; guard < 6 && goals.size() < 3; guard++) {
+            Goal g = makeGoal();
+            if (g == null) break;
+            goals.add(g);
+        }
+    }
+
+    /**
+     * Daily agenda check: when a goal is reached the council rewards the town (a little trust and grievance relief
+     * for everyone, chronicled as a completed goal), the goal leaves the agenda and a new one takes its place.
+     */
+    private void goalsStep() {
+        for (int i = goals.size() - 1; i >= 0; i--) {
+            Goal g = goals.get(i);
+            if (goalProgress(g) < 0.999999) {
+                // an agenda goal that has not been reached in two years is dropped and replaced (the town moves on)
+                if (currentDay() - g.createdDay > 720) goals.remove(i);
+                continue;
+            }
+            goalsDone++;
+            for (int j = 0; j < agents.size(); j++) {
+                Agent a = agents.get(j);
+                if (!a.alive) continue;
+                a.trust = clamp(a.trust + g.rewardTrust, 0.0, 100.0);
+                a.grievance = Math.max(0.0, a.grievance - g.rewardGrievance);
+            }
+            squareNews("goal", 2, "Цель выполнена: " + g.text + " (" + g.rewardText() + ")");
+            goals.remove(i);
+        }
+        refillGoals();
+    }
+
+    /**
+     * The town's rating from 0 to 5 stars, live: trust (up to 1.2), food (0.8), low grievance (0.8), calm (0.7),
+     * a healthy treasury (0.6), peace since the last uprising (0.5) and a comfortable, paved town (0.4).
+     */
+    public double townRating() {
+        double r = 0;
+        r += 1.2 * clamp01((meanTrustNow() - 20.0) / 55.0);
+        r += 0.8 * clamp01((meanSatietyNow() - 40.0) / 40.0);
+        r += 0.8 * clamp01(1.0 - meanGrievanceNow() / 30.0);
+        r += 0.7 * clamp01(1.0 - unrest / 70.0);
+        r += 0.6 * clamp01((treasury + 30000.0) / 30500.0);
+        double peace = lastRiotDay < 0 ? 1.0 : clamp01(1.0 - (currentDay() - lastRiotDay) / 360.0);
+        r += 0.5 * peace;
+        r += 0.4 * clamp01(0.5 * homeShare(true) + 0.35 * homeShare(false) + 0.15 * Math.min(1.0, roadsPaved / 30.0));
+        return clamp(r, 0.0, 5.0);
     }
 
     /** A shop left without a cashier raises the offered wage every day until someone takes the seat. */
@@ -3720,6 +4119,7 @@ public final class Simulation {
     private void completeSite(Building b) {
         if (b.type != Building.Type.CONSTRUCTION) return;
         Building.Type kind = b.plannedType;
+        int ownerHh = b.plannedOwnerHouseholdId;
         b.type = kind;
         b.progress = 1.0;
         b.builtTick = tick;
@@ -3786,6 +4186,35 @@ public final class Simulation {
             }
             default -> { }
         }
+        // news for the chronicle: only things the player can see and care about
+        String news = switch (kind) {
+            case HOUSE -> {
+                String who = householdAt(b);
+                yield who != null ? "Новоселье: дом семьи " + who + " готов" : "Новый дом готов";
+            }
+            case SHOP -> ownerHh >= 0
+                    ? "Частная лавка семьи " + householdSurname(ownerHh) + " открылась"
+                    : "Открылась городская лавка";
+            case FARM -> ownerHh >= 0
+                    ? "Частный хутор семьи " + householdSurname(ownerHh) + " открылся"
+                    : "Открылся городской хутор";
+            case SCHOOL -> "Открылась новая школа";
+            case HOSPITAL -> "Открылась новая больница";
+            default -> null;
+        };
+        if (news != null) {
+            int tier = (kind == Building.Type.SCHOOL || kind == Building.Type.HOSPITAL) ? 2 : 1;
+            chronicle("build", tier, news, b.x + 0.5, b.y + 0.5);
+        }
+    }
+
+    /** Surname of the family living in a house (by householdId or the household's homeBuilding), or null. */
+    private String householdAt(Building b) {
+        if (b.householdId >= 0 && b.householdId < households.size()) return householdSurname(b.householdId);
+        for (int i = 0; i < households.size(); i++) {
+            if (households.get(i).homeBuilding == b.id) return householdSurname(i);
+        }
+        return null;
     }
 
     // =====================================================================
@@ -4076,6 +4505,8 @@ public final class Simulation {
         // a wedding: the two become husband and wife; friends of either side bring a small gift to the new family
         w.spouseId = m.id;
         m.spouseId = w.id;
+        w.weddingDay = currentDay();
+        m.weddingDay = currentDay();
         weddings++;
         if (p.social.weddingGift > 0 && p.social.weddingMaxGuests > 0) {
             java.util.HashSet<Integer> visited = new java.util.HashSet<>();
@@ -4101,7 +4532,9 @@ public final class Simulation {
             }
         }
         households.add(fresh);
-        buildings.get(houseBuildingId).householdId = fresh.id;
+        Building home = buildings.get(houseBuildingId);
+        home.householdId = fresh.id;
+        chronicle("wedding", 1, "Свадьба: " + w.name + " и " + m.name + " стали семьёй", home.centerX(), home.centerY());
     }
 
     /**
@@ -4216,6 +4649,7 @@ public final class Simulation {
     public boolean orderBuild(Building.Type kind) {
         if (!isPublicWork(kind) || orders.size() >= 12) return false;
         orders.addLast(kind);
+        chronicleSameDay("order", 1, "Управа (вы): заказ — " + kindLabel(kind) + " (" + String.format(java.util.Locale.ROOT, "%.0f", publicWorkCost(kind)) + " М)");
         return true;
     }
 
@@ -4337,6 +4771,7 @@ public final class Simulation {
             lastCouncilKind = want;
             lastCouncilDay = currentDay();
             lastCouncilWhy = why;
+            chronicle("council", 1, "Управа заказала: " + kindLabel(want) + " (" + why + ")", -1, -1);
         }
         if (blockedByMoney) councilMoneyBlockedDays++;
     }
@@ -4699,6 +5134,7 @@ public final class Simulation {
         }
         societyStep();
         unrestStep();
+        goalsStep();
         recordObjectHistory();
         daily.add(snapshot());
         checkInvariants();
@@ -5223,6 +5659,10 @@ public final class Simulation {
         r.festivals = festivalsHeld;
         r.newcomers = newcomers;
         r.newcomerFamilies = newcomerFamilies;
+        r.goalsDone = goalsDone;
+        r.ratingEnd = townRating();
+        r.festivalsCalled = festivalsCalled;
+        r.festivalsSpent = festivalsSpent;
         r.ending = classifyEnding();
         return r;
     }

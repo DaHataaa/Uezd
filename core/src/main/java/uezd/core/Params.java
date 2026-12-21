@@ -383,6 +383,12 @@ public class Params {
         public int[] festivalDays = {90, 270};
         public double festivalGrievanceRelief = 5.0;
         public double festivalTrustGain = 1.5;
+        // --- the player's own lever: a festival called from the Uprava deck (paid by the treasury, with a cooldown)
+        public double festivalCallCost = 350.0;
+        public double festivalCallGrievanceRelief = 6.0;
+        public double festivalCallTrustGain = 2.5;
+        public double festivalCallUnrestRelief = 12.0;
+        public int festivalCallCooldownDays = 45;
     }
 
     public static class PopulationParams {

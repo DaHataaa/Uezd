@@ -68,7 +68,7 @@ public final class Century {
                 + "roadsPaved,roadsSpent,districtsFounded,treasuryEnd,taxRateEnd,taxes,allowance,"
                 + "births,deaths,starveDeaths,evictions,couplesFormed,shopsEnd,farmsEnd,housesEnd,housesBuilt,"
                 + "weddings,weddingGifts,friendGifts,friendGiftMoney,festivals,newcomers,newcomerFamilies,"
-                + "sekvestrDays,manualDoles,wealthTax,crossTieEnd");
+                + "sekvestrDays,manualDoles,wealthTax,crossTieEnd,goalsDone,ratingEnd,festivalsCalled,festivalsSpent");
 
         for (long seed = seedFrom; seed <= seedTo; seed++) {
             Simulation sim = new Simulation(base, seed);
@@ -117,7 +117,8 @@ public final class Century {
                             + "  дорог проложено %d (%.0f М), новых посадов %d; казна %.0f, ставка налога %.3f;%n"
                             + "  родилось %d, умерло %d (голодных %d), выселено %d, пар %d; лавок %d, ферм %d, домов %d (+%d);%n"
                             + "  жизнь: свадеб %d (подарки %.0f М), дружеских подарков %d (%.0f М), праздников %d, переселенцев %d семей (%d чел.),%n"
-                            + "  секвестр %d дн., хлебных выдач игрока %d, налог на достаток %.0f М, дружба между обществами %.1f%%.%n%n",
+                            + "  секвестр %d дн., хлебных выдач игрока %d, налог на достаток %.0f М, дружба между обществами %.1f%%;%n"
+                            + "  повестка: целей выполнено %d, оценка городка %.2f, праздников игрока %d (%.0f М).%n%n",
                     seed, s.ending.label, s.ending.id, s.populationEnd, s.peakPopulation, s.trustEnd, s.grievanceEnd, s.giniEnd,
                     s.riots, s.riotDays, s.concessions, s.suppressedRiots, s.splitDays, s.civilWarDays, s.fights,
                     s.fightDeaths, s.riotDeaths, s.riotLooted, s.dolePaid,
@@ -126,11 +127,12 @@ public final class Century {
                     s.births, s.deaths, s.starvationDeaths, s.evictions, s.couplesFormed, s.shopsEnd, farms(sim),
                     s.housesEnd, s.housesBuilt,
                     s.weddings, s.weddingGifts, s.friendGifts, s.friendGiftMoney, s.festivals, s.newcomerFamilies,
-                    s.newcomers, s.sekvestrDays, s.manualDoles, s.wealthTax, s.crossTieShareEnd * 100.0));
+                    s.newcomers, s.sekvestrDays, s.manualDoles, s.wealthTax, s.crossTieShareEnd * 100.0,
+                    s.goalsDone, s.ratingEnd, s.festivalsCalled, s.festivalsSpent));
             csvLines.add(String.format(Locale.ROOT,
                     "%d,%d,%s,%d,%d,%.2f,%.2f,%.3f,%.2f,%.2f,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%.2f,"
                             + "%d,%d,%.2f,%.2f,%.2f,%d,%.2f,%d,%.2f,%.4f,%.2f,%.2f,%d,%d,%d,%d,%d,%d,%d,%d,%d,"
-                            + "%d,%.2f,%d,%.2f,%d,%d,%d,%d,%d,%.2f,%.4f",
+                            + "%d,%.2f,%d,%.2f,%d,%d,%d,%d,%d,%.2f,%.4f,%d,%.2f,%d,%.2f",
                     seed, years, s.ending.id, s.populationEnd, s.peakPopulation, s.trustEnd, s.grievanceEnd, s.giniEnd,
                     s.unrestEnd, s.factionTensionEnd, s.factionTradEnd, s.factionEqEnd, s.factionMarketEnd, s.factionNoneEnd,
                     s.riots, s.riotDays, s.concessions, s.suppressedRiots, s.civilWarDays, s.splitDays, s.fights,
@@ -140,7 +142,8 @@ public final class Century {
                     s.births, s.deaths, s.starvationDeaths, s.evictions, s.couplesFormed, s.shopsEnd, farms(sim),
                     s.housesEnd, s.housesBuilt,
                     s.weddings, s.weddingGifts, s.friendGifts, s.friendGiftMoney, s.festivals, s.newcomerFamilies,
-                    s.newcomers, s.sekvestrDays, s.manualDoles, s.wealthTax, s.crossTieShareEnd));
+                    s.newcomers, s.sekvestrDays, s.manualDoles, s.wealthTax, s.crossTieShareEnd,
+                    s.goalsDone, s.ratingEnd, s.festivalsCalled, s.festivalsSpent));
             System.out.printf(Locale.ROOT, "seed %d, %d years: ending=%s, pop=%d (peak %d), trust=%.1f, griev=%.2f, gini=%.2f, "
                             + "riots=%d (conc %d, supp %d), civilWarDays=%d, splitDays=%d, fights=%d, firms=%d, roads=%d, districts=%d, treasury=%.0f%n",
                     seed, years, s.ending.label, s.populationEnd, s.peakPopulation, s.trustEnd, s.grievanceEnd, s.giniEnd,

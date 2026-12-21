@@ -138,6 +138,12 @@ public final class RunSummary {
     public long festivals;
     public long newcomers;
     public long newcomerFamilies;
+    /** Goals of the council's agenda reached during the run and the town's live rating (0..5) at the end. */
+    public long goalsDone;
+    public double ratingEnd;
+    /** Festivals the player called from the Uprava deck and what they cost the treasury. */
+    public long festivalsCalled;
+    public double festivalsSpent;
 
     public LinkedHashMap<String, Object> toMap() {
         LinkedHashMap<String, Object> m = new LinkedHashMap<>();
@@ -263,6 +269,10 @@ public final class RunSummary {
         m.put("festivals", festivals);
         m.put("newcomers", newcomers);
         m.put("newcomerFamilies", newcomerFamilies);
+        m.put("goalsDone", goalsDone);
+        m.put("ratingEnd", round(ratingEnd));
+        m.put("festivalsCalled", festivalsCalled);
+        m.put("festivalsSpent", round(festivalsSpent));
         return m;
     }
 
