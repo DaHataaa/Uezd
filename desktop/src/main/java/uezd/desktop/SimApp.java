@@ -70,6 +70,7 @@ public final class SimApp extends ApplicationAdapter {
     private static final float[] COL_JOB = {0.647f, 0.310f, 0.839f};      // orchid
     private static final float[] COL_IDLE = {0.357f, 0.431f, 0.525f};     // steel slate (rests and strolls)
     private static final float[] COL_HUNGRY = {0.863f, 0.294f, 0.243f};   // signal red
+    private static final float[] COL_RIOT = {0.720f, 0.090f, 0.180f};     // deep crimson: rioting on the square
 
     /** Daylight keyframes: hour, red, green, blue. */
     private static final double[][] LIGHT_KEYS = {
@@ -1497,11 +1498,21 @@ public final class SimApp extends ApplicationAdapter {
                 }
                 float r, g, b;
                 if (sim.street[idx]) {
-                    // packed-earth lane of the town plan
-                    r = 0.842f; g = 0.774f; b = 0.630f;
-                    float grain = hash01(x, y, 12);
-                    if (grain < 0.32f) { r -= 0.022f; g -= 0.020f; b -= 0.017f; }
-                    else if (grain > 0.80f) { r += 0.018f; g += 0.016f; b += 0.014f; }
+                    if (sim.paved[idx]) {
+                        // paved road: worn stone slabs laid by the town
+                        boolean light = ((((x >> 1) + (y >> 1)) & 1) == 0);
+                        r = light ? 0.835f : 0.790f;
+                        g = light ? 0.805f : 0.762f;
+                        b = light ? 0.742f : 0.700f;
+                        float grain = hash01(x, y, 14);
+                        if (grain < 0.18f) { r -= 0.020f; g -= 0.019f; b -= 0.017f; }
+                    } else {
+                        // packed-earth lane of the town plan
+                        r = 0.842f; g = 0.774f; b = 0.630f;
+                        float grain = hash01(x, y, 12);
+                        if (grain < 0.32f) { r -= 0.022f; g -= 0.020f; b -= 0.017f; }
+                        else if (grain > 0.80f) { r += 0.018f; g += 0.016f; b += 0.014f; }
+                    }
                     if (sim.weather == Weather.SNOW) {
                         float k = 0.62f;
                         r = r + (0.905f - r) * k; g = g + (0.915f - g) * k; b = b + (0.940f - b) * k;
@@ -2174,6 +2185,7 @@ public final class SimApp extends ApplicationAdapter {
                 }
                 case FIND_JOB -> c = COL_JOB;
                 case IDLE, STROLL -> c = COL_IDLE;
+                case RIOT -> c = COL_RIOT;
                 default -> c = COL_IDLE;
             }
         }

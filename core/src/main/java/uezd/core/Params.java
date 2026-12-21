@@ -27,6 +27,18 @@ public class Params {
     public ConstructionParams construction = new ConstructionParams();
     /** Municipal development: civic buildings for a growing town and small amenities (street lamps, trees). */
     public TownParams town = new TownParams();
+    /** Societies of convictions: core beliefs, factions and the tension between them. */
+    public SocietyParams society = new SocietyParams();
+    /** Street conflicts and fights. */
+    public ConflictParams conflict = new ConflictParams();
+    /** Public unrest, riots, concessions and crackdowns. */
+    public UnrestParams unrest = new UnrestParams();
+    /** Private enterprise: households founding their own shops and farms. */
+    public EnterpriseParams enterprise = new EnterpriseParams();
+    /** Territory growth (new districts) and paved roads. */
+    public ExpansionParams expansion = new ExpansionParams();
+    /** Thresholds that turn a finished run into an ending. */
+    public EndingsParams endings = new EndingsParams();
 
     public static class SimParams {
         public int ticksPerDay = 144;          // 10 minutes per tick (hours are converted with ticksPerDay / 24)
@@ -268,7 +280,8 @@ public class Params {
         public double foodPriceStart = 11.0;
         public double foodPriceMin = 4.0;
         public double foodPriceMax = 25.0;
-        public double wholesalePrice = 11.5;
+        /** Farm-gate price: shops buy from farms cheaper than they sell, so the trade margin pays their wages. */
+        public double wholesalePrice = 9.0;
         public double restockHigh = 125.0;               // shops top up their shelves to this level every tick
         public int priceAdjustIntervalTicks = 0;         // 0 = fixed municipal price; 144 = daily market pricing
         public double priceTargetDaysOfStock = 0.44;     // desired shop stock expressed in days of sales
@@ -283,7 +296,13 @@ public class Params {
 
     /** Taxes, allowances, the town treasury and the housing levy. */
     public static class FiscalParams {
-        public double taxRate = 0.27;                    // income tax on wages, collected into the treasury
+        public double taxRate = 0.27;                    // starting income tax on wages, collected into the treasury
+        /** The council adjusts the income tax daily to keep the treasury near taxTreasuryTarget (false = fixed taxRate). */
+        public boolean autoTax = false;
+        public double taxAdjustPerDay = 0.0002;          // rate points per day (0.07 per year)
+        public double taxMin = 0.05;
+        public double taxMax = 0.36;
+        public double taxTreasuryTarget = 1200.0;        // below it the tax creeps up, above twice it the tax is cut
         public double treasuryInitial = 500.0;           // starting balance of the town treasury
         public double treasuryReserve = 700.0;           // public works never take the treasury below this reserve
         /** State child allowance: coins per child under working age per day, paid from the municipal sector. */
@@ -471,6 +490,198 @@ public class Params {
         public double treeTrustPerDay() {
             return comfortTrustPerDay * (1.0 - lampShareOfComfort);
         }
+    }
+
+    /**
+     * Society: convictions have a core. While a child grows up the core simply follows the current beliefs (family,
+     * school, friends); by the age of 16 convictions are fixed, and an adult only bends under talks and daily life,
+     * being gently pulled back to his core. The core places an adult in one of the three societies (factions):
+     * TRADITION (tradition + order), EQUALITY (equality + order), MARKET (the opposite pole of equality).
+     */
+    public static class SocietyParams {
+        public boolean factionsEnabled = true;
+        /** Daily pull of an adult's beliefs back to the core convictions (0 = pure imitation, as before). */
+        public double axisAnchorPullPerDay = 0.02;
+        /** While growing up, how far family, school and friends bend the convictions a child was born with (0..1). */
+        public double upbringingShift = 0.5;
+        /** Minimum fit with a society's value profile; below it a resident stays unaffiliated. */
+        public double factionMinFit = 0.045;
+        /** Share of the order axis inside the equality / market fit (the rest is the equality axis). */
+        public double factionOrderShare = 0.25;
+        /** Daily cooling of tension between societies (share per day). */
+        public double tensionDecayPerDay = 0.025;
+        /** Tension added by one fight between members of different societies. */
+        public double tensionPerFight = 1.5;
+        /** Daily tension built by two large opposing societies: weight × 4·p1·p2 × closeness of their beliefs. */
+        public double tensionPolarization = 1.5;
+        /** Tension above this means the town is split ("раскол"): rivals clash in the street. */
+        public double splitThreshold = 45.0;
+        /** Tension above this is open civil strife ("междоусобица"). */
+        public double civilWarThreshold = 72.0;
+        /** During a split, how much more often members of rival societies start fights. */
+        public double splitHeatMult = 2.0;
+        /** During a civil war, how much more often fights happen at all. */
+        public double civilWarHeatMult = 3.0;
+        /** War weariness: extra daily drop of tension while a civil strife is going on (wars burn out). */
+        public double warExhaustionPerDay = 1.6;
+    }
+
+    /** Street conflicts: an aggrieved adult may pick a quarrel with somebody standing nearby. */
+    public static class ConflictParams {
+        public boolean enabled = true;
+        /** How often (in ticks) quarrels are checked. */
+        public int checkEveryTicks = 6;
+        /** Chance per check for one aggrieved adult to start a fight (scaled by his grievance and tension). */
+        public double fightChancePerAgent = 0.0004;
+        /** A street day rarely sees more brawls than this (keeps a crisis from turning into a slaughter). */
+        public double maxFightsPerDay = 2.0;
+        /** A resident starts fights only when his grievance reaches this level. */
+        public double fightMinGrievance = 25.0;
+        /** Reach of a brawl: people standing within this many cells of each other. */
+        public double fightRadius = 2.5;
+        /** Health lost by the loser of a fight (the winner gets off with a quarter of that). */
+        public double fightDamage = 16.0;
+        /** Chance that the loser dies of his injuries. */
+        public double fightDeathChance = 0.012;
+        /** Grievance added to both fighters by a brawl. */
+        public double fightGrievanceAdd = 5.0;
+        /** Opinion drop between the fighters. */
+        public double fightOpinionHit = 45.0;
+        /** How much more willing a fighter is to pick somebody from a rival society. */
+        public double rivalWeight = 2.5;
+        /** Grievance gained by witnesses of a brawl (within the fight radius; at most witnessMax of them). */
+        public double witnessGrievance = 0.3;
+        public int witnessMax = 4;
+    }
+
+    /**
+     * Unrest: a daily town-wide mood (0..100) built by aggrieved residents, grievance, distrust, hunger, evictions
+     * and tension between societies. It cools every day. Above the riot threshold an uprising starts: aggrieved
+     * distrustful adults stop working, gather on the square, loot shops and clash with loyalists. After
+     * riotDecisionDays the council either yields (bread money for every household, grievance relief, trust gain)
+     * if the rioters are numerous enough, or cracks down (grievance and distrust grow, the wounded and dead remain).
+     */
+    public static class UnrestParams {
+        public boolean enabled = true;
+        /** How fast unrest moves toward the day's pressure: unrest += (pressure - unrest) × relaxPerDay. */
+        public double relaxPerDay = 0.2;
+        /** A resident counts as aggrieved for unrest when his grievance reaches this level. */
+        public double aggrievedLevel = 30.0;
+        /** Unrest from the share of aggrieved residents. */
+        public double aggrievedWeight = 45.0;
+        /** Unrest from the mean grievance. */
+        public double grievanceWeight = 0.55;
+        /** Trust level considered normal; lower trust feeds unrest. */
+        public double distrustReference = 50.0;
+        public double distrustWeight = 0.5;
+        /** A resident counts as hungry below this satiety. */
+        public double hungerLevel = 35.0;
+        public double hungerWeight = 40.0;
+        /** Unrest from evictions in the last 30 days per 100 residents. */
+        public double evictionWeight = 1.0;
+        /** Unrest from the share of days with empty shelves in the last 30 days. */
+        public double stockoutWeight = 4.0;
+        /** Unrest from tension between societies (× factionTension). */
+        public double factionTensionWeight = 0.10;
+        /** Unrest level at which an uprising starts. */
+        public double riotThreshold = 55.0;
+        /** An uprising ends when unrest falls to this level (after a crackdown). */
+        public double riotCalmThreshold = 30.0;
+        /** Rioters: adults with grievance at least this high and trust at most riotMaxTrust, not blaming themselves. */
+        public double riotMinGrievance = 25.0;
+        public double riotMaxTrust = 45.0;
+        /** Share of adults who must be rioting for the council to yield. */
+        public double riotWinShare = 0.30;
+        /** Days of rioting before the council decides: yield or crack down. */
+        public int riotDecisionDays = 3;
+        /** The pull of rioting vs work: base desire + grievance × pull. */
+        public double riotDesire = 45.0;
+        public double riotGrievancePull = 0.9;
+        /** Concession: bread money from the treasury per resident, relief and trust gain for everyone. */
+        public double riotDolePerResident = 1.5;
+        public double doleGrievanceRelief = 12.0;
+        public double doleUnrestRelief = 40.0;
+        public double doleTrustGain = 4.0;
+        /** Crackdown: grievance and trust loss for rioters, unrest drop, injuries and deaths. */
+        public double suppressGrievance = 8.0;
+        public double suppressTrustLoss = 4.0;
+        public double suppressUnrestDrop = 30.0;
+        public double riotInjuryChance = 0.25;
+        public double riotDeathChance = 0.03;
+        /** Per tick while rioting on the square: chance to loot one loaf from a shop, chance to brawl with a loyalist. */
+        public double riotLootChancePerTick = 0.012;
+        public double riotBrawlChancePerTick = 0.002;
+    }
+
+    /**
+     * Private enterprise: a wealthy household with an enterprising adult (craft, will, no strong egalitarian streak)
+     * may found a private firm — a farm (hutor) or a shop — paying for the construction itself. The firm's daily
+     * cash is settled with its owner: everything above the working capital is profit (minus a small enterprise tax),
+     * a loss is covered by the owner's family and, if they cannot, by the treasury.
+     */
+    public static class EnterpriseParams {
+        public boolean enabled = true;
+        public boolean allowPrivateFarm = true;
+        public boolean allowPrivateShop = true;
+        /** How many private firms may operate (or be under construction) at once. */
+        public int maxPrivateFirms = 4;
+        /** Daily chance that a new firm is founded when there are eligible households. */
+        public double foundChancePerDay = 0.01;
+        /** The founder's family keeps at least this much money after paying for the construction. */
+        public double founderReserve = 60.0;
+        public double founderMinCraft = 20.0;
+        public double founderMinWill = 0.5;
+        public double founderMaxEq = 0.15;
+        public double founderMaxAge = 60.0;
+        /** Share of the private firm's daily profit taken by the treasury. */
+        public double profitTaxRate = 0.35;
+        /** Private farm (hutor): price paid by the founder, builder-hours, seats and wage. */
+        public double farmCost = 90.0;
+        public double farmWorkHours = 24.0;
+        public int farmSlots = 14;
+        public double farmWagePerHour = 0.0;   // 0 = kinds.farm.wagePerHour
+        /** Load norms used to choose what is missing: residents per farm / per shop. */
+        public double farmResidentsNorm = 160.0;
+        public double shopResidentsNorm = 150.0;
+        /** Working capital kept in the firm; the rest of the daily cash above it goes to the owner. */
+        public double keepCash = 60.0;
+        /** Daily franchise (patent) fee a private firm pays the treasury out of its cash before profit is split. */
+        public double franchiseFeePerDay = 70.0;
+    }
+
+    /** Territory growth (new districts with a new street and lots) and paved roads. */
+    public static class ExpansionParams {
+        public boolean enabled = true;
+        /** Free planned lots below this number trigger the laying out of a new district. */
+        public int lowLotThreshold = 6;
+        /** Length (in cells) of the new street laid out in a district. */
+        public int districtStreetLength = 7;
+        /** Maximum number of new districts over the whole run. */
+        public int maxDistricts = 12;
+        /** Paving of streets: the busiest unpaved street cells are paved while the treasury can pay. */
+        public boolean roadsEnabled = true;
+        public double roadCostPerCell = 5.0;
+        public int roadCellsPerOrder = 8;
+        public double roadSpeedBonus = 0.18;
+        /** The treasury keeps at least this much when paving (0 = fiscal.treasuryReserve). */
+        public double roadTreasuryReserve = 200.0;
+        /** Only cells with wear at least this high are worth paving (0 = any street cell). */
+        public double roadMinWear = 2.0;
+    }
+
+    /** Thresholds that classify a finished run into one of the endings. */
+    public static class EndingsParams {
+        public double depopulationShare = 0.45;
+        public int depopulationFloor = 80;
+        /** How long (days) a civil war, split or riot outcome keeps its mark on the ending. */
+        public int civilWarMemoryDays = 720;
+        public int splitMemoryDays = 360;
+        public int riotMemoryDays = 720;
+        public int oligarchyMinFirms = 3;
+        public double oligarchyGini = 0.78;
+        public double prosperityGrowth = 0.005;
+        public double prosperityTrust = 55.0;
+        public double prosperityMaxGrievance = 10.0;
     }
 
     /**

@@ -161,14 +161,21 @@ public final class Generations {
                     "%nИтог: население %d, взрослых %d, занято %d, безработных %.1f; сытость %.1f, настроение %.1f, доверие %.1f, обида %.2f, джини %.2f;%n"
                             + "  казна %.0f, налоги %.0f, пособия %.0f; домов %d (+%d), лавок %d, школ %d, больниц %d, фонарей %d, деревьев %d;%n"
                             + "  родилось %d, умерло %d (голодных %d), выселено %d, бездомных %d; знания %.1f, мастерство %.1f;%n"
-                            + "  управа: решений %d, дней без писарей %d, дней без денег %d; болезней %d, вылечено %d; прогулок %d; пар создано %d%n",
+                            + "  управа: решений %d, дней без писарей %d, дней без денег %d; болезней %d, вылечено %d; прогулок %d; пар создано %d;%n"
+                            + "  общества: накал %.1f (Традиция %d / Равенство %d / Рынок %d / без стороны %d); бунтов %d (уступок %d, подавлено %d), раскол %d дн., междоусобица %d дн.;%n"
+                            + "  драк %d (погибло %d, в бунтах %d); частных фирм основано %d (работает %d), прибыль %.0f, пошлины и налог %.0f; дорог %d, посадов %d;%n"
+                            + "  КОНЦОВКА: %s (%s)%n",
                     s.populationEnd, s.adultsEnd, s.employedEnd, s.unemployedRateEnd, s.satietyEnd, s.moodEnd, s.trustEnd, s.grievanceEnd, s.giniEnd,
                     s.treasuryEnd, s.taxes, s.allowance, s.housesEnd, s.housesBuilt, s.shopsEnd, s.schoolsEnd, s.hospitalsEnd, s.lampsEnd, s.treesEnd,
                     s.births, s.deaths, s.starvationDeaths, s.evictions, s.homelessEnd, lastMeanKnowledge(sim), s.meanCraft,
-                    s.councilDecisions, s.councilNoClerkDays, s.councilMoneyBlockedDays, s.illnessCases, s.healedCases, s.strolls, s.couplesFormed));
+                    s.councilDecisions, s.councilNoClerkDays, s.councilMoneyBlockedDays, s.illnessCases, s.healedCases, s.strolls, s.couplesFormed,
+                    s.factionTensionEnd, s.factionTradEnd, s.factionEqEnd, s.factionMarketEnd, s.factionNoneEnd,
+                    s.riots, s.concessions, s.suppressedRiots, s.splitDays, s.civilWarDays,
+                    s.fights, s.fightDeaths, s.riotDeaths, s.privateFirmsFounded, s.privateFirmsEnd, s.privateProfit, s.enterpriseTax,
+                    s.roadsPaved, s.districtsFounded, s.ending.label, s.ending.id));
             report.append('\n');
-            System.out.printf(Locale.ROOT, "seed %d, %d years: pop=%d, born=%d, dead=%d, gens=%d, trust=%.1f, griev=%.2f%n",
-                    seed, years, s.populationEnd, s.births, dead, maxG + 1, s.trustEnd, s.grievanceEnd);
+            System.out.printf(Locale.ROOT, "seed %d, %d years: pop=%d, born=%d, dead=%d, gens=%d, trust=%.1f, griev=%.2f, ending=%s%n",
+                    seed, years, s.populationEnd, s.births, dead, maxG + 1, s.trustEnd, s.grievanceEnd, s.ending.id);
         }
         if (out != null) {
             Path path = Paths.get(out);

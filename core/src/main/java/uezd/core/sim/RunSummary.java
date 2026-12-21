@@ -46,6 +46,8 @@ public final class RunSummary {
     public double unpaidWages;
     public double moneyTotal;
     public double treasuryEnd;
+    /** Income tax actually charged at the end (with fiscal.autoTax the council adjusts it during the run). */
+    public double taxRateEnd;
     public double taxes;
     public double allowance;
     public double housingTax;
@@ -90,6 +92,39 @@ public final class RunSummary {
     public double volatilePriceDayShare;
     /** Share of days with harsh weather (storm, drought, frost). */
     public double badWeatherShare;
+    // --- societies, conflicts, unrest, endings
+    /** How the story of this run ended (classified from the chronicle). */
+    public Ending ending = Ending.STAGNATION;
+    public double unrestEnd;
+    public double factionTensionEnd;
+    public int factionTradEnd;
+    public int factionEqEnd;
+    public int factionMarketEnd;
+    public int factionNoneEnd;
+    public long riots;
+    public long riotDays;
+    public long concessions;
+    public long suppressedRiots;
+    public long civilWarDays;
+    public long splitDays;
+    public long fights;
+    public long fightDeaths;
+    public long riotDeaths;
+    public long riotInjuries;
+    public long riotLooted;
+    public double dolePaid;
+    public int peakPopulation;
+    // --- private enterprise
+    public long privateFirmsEnd;
+    public long privateFirmsFounded;
+    public double privateProfit;
+    public double privateSubsidies;
+    public double enterpriseTax;
+    // --- roads and territory
+    public long roadsPaved;
+    public double roadsSpent;
+    public long districtsFounded;
+    public int pavedCellsEnd;
 
     public LinkedHashMap<String, Object> toMap() {
         LinkedHashMap<String, Object> m = new LinkedHashMap<>();
@@ -137,6 +172,7 @@ public final class RunSummary {
         m.put("unpaidWages", round(unpaidWages));
         m.put("moneyTotal", round(moneyTotal));
         m.put("treasuryEnd", round(treasuryEnd));
+        m.put("taxRateEnd", round(taxRateEnd));
         m.put("taxes", round(taxes));
         m.put("allowance", round(allowance));
         m.put("housingTax", round(housingTax));
@@ -174,6 +210,34 @@ public final class RunSummary {
         m.put("knowledgeEnd", round(meanKnowledge));
         m.put("ageMean", round(meanAge));
         m.put("friendsMean", round(meanFriends));
+        m.put("ending", ending.id);
+        m.put("unrestEnd", round(unrestEnd));
+        m.put("factionTensionEnd", round(factionTensionEnd));
+        m.put("factionTradEnd", factionTradEnd);
+        m.put("factionEqEnd", factionEqEnd);
+        m.put("factionMarketEnd", factionMarketEnd);
+        m.put("factionNoneEnd", factionNoneEnd);
+        m.put("riots", riots);
+        m.put("riotDays", riotDays);
+        m.put("concessions", concessions);
+        m.put("suppressedRiots", suppressedRiots);
+        m.put("civilWarDays", civilWarDays);
+        m.put("splitDays", splitDays);
+        m.put("fights", fights);
+        m.put("fightDeaths", fightDeaths);
+        m.put("riotDeaths", riotDeaths);
+        m.put("riotInjuries", riotInjuries);
+        m.put("riotLooted", riotLooted);
+        m.put("dolePaid", round(dolePaid));
+        m.put("peakPop", peakPopulation);
+        m.put("privateFirmsEnd", privateFirmsEnd);
+        m.put("privateFirmsFounded", privateFirmsFounded);
+        m.put("privateProfit", round(privateProfit));
+        m.put("privateSubsidies", round(privateSubsidies));
+        m.put("enterpriseTax", round(enterpriseTax));
+        m.put("roadsPaved", roadsPaved);
+        m.put("roadsSpent", round(roadsSpent));
+        m.put("districtsFounded", districtsFounded);
         return m;
     }
 

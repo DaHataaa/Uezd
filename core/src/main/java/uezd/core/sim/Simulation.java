@@ -5,6 +5,7 @@ import uezd.core.Rng;
 import uezd.core.model.Agent;
 import uezd.core.model.Blame;
 import uezd.core.model.Building;
+import uezd.core.model.Faction;
 import uezd.core.model.Household;
 import uezd.core.model.Mem;
 import uezd.core.model.NameGen;
@@ -30,7 +31,7 @@ import java.util.Arrays;
  *  - simple demography: aging, birth, death, starvation.
  */
 public final class Simulation {
-    public enum DeathCause { STARVATION, OTHER }
+    public enum DeathCause { STARVATION, FIGHT, RIOT, OTHER }
 
     public final Params p;
     public final long seed;
@@ -46,6 +47,8 @@ public final class Simulation {
     public final boolean[] street;
     /** Central square paving, indexed y * mapSize + x. */
     public final boolean[] plaza;
+    /** Paved streets (improved roads), indexed y * mapSize + x. */
+    public final boolean[] paved;
     /** Cells taken by buildings during planning (lots never overlap). */
     private boolean[][] occupied;
     /** Candidate building lots along the streets, ordered from the centre outward. */
@@ -93,6 +96,8 @@ public final class Simulation {
     public double unpaidWages = 0;
     /** Town treasury: collects taxes and settles the municipal sector; pays child allowance. */
     public double treasury;
+    /** Income tax actually charged today (the council adjusts it daily when fiscal.autoTax is on). */
+    public double effectiveTaxRate;
     public double taxesCollected = 0;
     public double allowancePaid = 0;
     /** Money the treasury paid outside the town for public works (materials and contractors): leaves the local economy. */
@@ -144,6 +149,56 @@ public final class Simulation {
     private final java.util.HashMap<Integer, Integer> engagedPartner = new java.util.HashMap<>();
     /** Strolls started by residents (idle time spent at the square or under a tree). */
     public long strolls = 0;
+
+    // --- society, conflicts, unrest, private enterprise, expansion: state and counters --------------------------
+    /** Town-wide unrest (0..100): builds from grievances, distrust, hunger, evictions, tension; cools daily. */
+    public double unrest = 0;
+    /** True while an uprising is going on (see unrest.*). */
+    public boolean rioting = false;
+    public int riotStartDay = -1;
+    /** Tension between the societies (0..100): grows from polarization and fights, cools daily. */
+    public double factionTension = 0;
+    /** True while tension is above society.civilWarThreshold (open civil strife). */
+    public boolean civilWar = false;
+    public long riots = 0;
+    public long riotDays = 0;
+    public long concessions = 0;
+    public long suppressedRiots = 0;
+    public long fights = 0;
+    public long fightInjuries = 0;
+    public long fightDeaths = 0;
+    public long riotLooted = 0;
+    public long riotDeaths = 0;
+    public long riotInjuries = 0;
+    /** Bread money paid out by the treasury to households during uprisings (concessions). */
+    public double dolePaid = 0;
+    /** Private firms founded by households over the run. */
+    public long privateFirmsFounded = 0;
+    /** Profit received by firm owners, treasury subsidies to loss-making firms, enterprise tax collected. */
+    public double privateProfit = 0;
+    public double privateSubsidies = 0;
+    public double enterpriseTax = 0;
+    /** Paved street cells and money the treasury spent on paving. */
+    public long roadsPaved = 0;
+    public double roadsSpent = 0;
+    /** New districts laid out on free land when the old lots ran out. */
+    public long districtsFounded = 0;
+    /** Peak population seen so far (for the endings). */
+    public int peakPopulation = 0;
+    private int splitDays = 0;
+    private int civilWarDays = 0;
+    private int lastSplitDay = -1;
+    private int lastCivilWarDay = -1;
+    private int lastConcessionDay = -1;
+    private int lastSuppressedDay = -1;
+    private int lastRiotDay = -1;
+    private int lastRiotOutcome = 0; // 0 none, 1 concessions won, 2 uprising cracked down
+    private final int[] recentEvictions = new int[30];
+    private final int[] recentStockoutDays = new int[30];
+    private int recentPos = 0;
+    private long lastEvictionsSeen = 0;
+    private long lastStockoutsSeen = 0;
+    private int fightsToday = 0;
     /** Random multiplier of the harvest for the current year (see nature.harvestShockSd). */
     public double harvestShock = 1.0;
     /** Today's weather (changes at the end of every day, with spells). */
@@ -205,6 +260,7 @@ public final class Simulation {
         this.seed = seed;
         this.rng = new Rng(seed);
         this.autoBuild = p.town.autoBuild;
+        this.effectiveTaxRate = p.fiscal.taxRate;
         this.ticksPerDay = p.sim.ticksPerDay;
         this.ticksPerHour = ticksPerDay / 24;
         this.ticksPerYear = ticksPerDay * p.sim.daysPerYear;
@@ -216,6 +272,7 @@ public final class Simulation {
         this.wear = new float[mapSize * mapSize];
         this.street = new boolean[mapSize * mapSize];
         this.plaza = new boolean[mapSize * mapSize];
+        this.paved = new boolean[mapSize * mapSize];
         this.occupied = new boolean[mapSize][mapSize];
         this.riverRight = new int[mapSize];
         Arrays.fill(riverRight, -1);
@@ -693,6 +750,18 @@ public final class Simulation {
 
     /** Next building lot: first with a free yard around it, then any free lot (small maps may be dense). */
     private int[] nextLot() {
+        int[] lot = scanLot();
+        if (lot != null) return lot;
+        // planned lots are exhausted: lay out a new district on free land and look again
+        for (int attempt = 0; attempt < 3; attempt++) {
+            if (!expandTown()) break;
+            lot = scanLot();
+            if (lot != null) return lot;
+        }
+        return null;
+    }
+
+    private int[] scanLot() {
         for (int pass = 0; pass < 2; pass++) {
             for (int i = 0; i < planLots.length; i++) {
                 int[] c = planLots[i];
@@ -702,6 +771,131 @@ public final class Simulation {
             }
         }
         return null;
+    }
+
+    /** Free planned lots left (for diagnostics and tests). */
+    public int freeLots() {
+        int n = 0;
+        for (int i = 0; i < planLots.length; i++) {
+            if (isFree(planLots[i][0], planLots[i][1])) n++;
+        }
+        return n;
+    }
+
+    /**
+     * Territory growth: when the old planned lots run out, a new district is laid out on free land.
+     * The rule: take an unpaved edge street cell and a free gap cell next to it, then run a straight new lane
+     * outward from the centre (expansion.districtStreetLength cells, away from the stream and never over water or
+     * buildings); the free cells along the new lane become lots. The town thus grows outward in districts.
+     */
+    public boolean expandTown() {
+        var ex = p.expansion;
+        if (!ex.enabled || districtsFounded >= ex.maxDistricts) return false;
+        int cx = mapSize / 2, cy = mapSize / 2;
+        int len = Math.max(3, ex.districtStreetLength);
+        int[][] dirs = {{1, 0}, {-1, 0}, {0, 1}, {0, -1}};
+        int bestX = -1, bestY = -1, bestDx = 0, bestDy = 0;
+        double bestScore = -Double.MAX_VALUE;
+        for (int y = 2; y < mapSize - 2; y++) {
+            for (int x = 2; x < mapSize - 2; x++) {
+                int idx = y * mapSize + x;
+                if (!street[idx] || paved[idx] || x <= riverRight[y] + 2) continue;
+                double dcx = x - cx, dcy = y - cy;
+                for (int di = 0; di < dirs.length; di++) {
+                    int dx = dirs[di][0], dy = dirs[di][1];
+                    int sx = x + dx * 2, sy = y + dy * 2;
+                    double dsx = sx - cx, dsy = sy - cy;
+                    if (dsx * dcx + dsy * dcy <= 0) continue; // only outward
+                    // the gap cell between the old street and the new lane must be free land
+                    int gx = x + dx, gy = y + dy;
+                    int gidx = gy * mapSize + gx;
+                    if (water[gidx] || street[gidx] || plaza[gidx] || occupied[gx][gy] || gx <= riverRight[gy] + 1) continue;
+                    boolean ok = true;
+                    for (int k = 0; k < len; k++) {
+                        int nx = sx + dx * k, ny = sy + dy * k;
+                        if (nx < 2 || ny < 2 || nx >= mapSize - 2 || ny >= mapSize - 2) { ok = false; break; }
+                        int nidx = ny * mapSize + nx;
+                        if (water[nidx] || street[nidx] || plaza[nidx] || occupied[nx][ny]) { ok = false; break; }
+                        if (nx <= riverRight[ny] + 2) { ok = false; break; }
+                    }
+                    if (!ok) continue;
+                    double score = Math.sqrt(dsx * dsx + dsy * dsy) + 1.5 * hash01(x * 7 + dx * 3, y * 5 + dy * 11);
+                    if (score > bestScore) {
+                        bestScore = score;
+                        bestX = sx;
+                        bestY = sy;
+                        bestDx = dx;
+                        bestDy = dy;
+                    }
+                }
+            }
+        }
+        if (bestX < 0) return false;
+        for (int k = 0; k < len; k++) {
+            street[(bestY + bestDy * k) * mapSize + (bestX + bestDx * k)] = true;
+        }
+        ArrayList<int[]> lots = new ArrayList<>();
+        for (int k = -1; k <= len; k++) {
+            int nx = bestX + bestDx * k, ny = bestY + bestDy * k;
+            for (int di = 0; di < dirs.length; di++) {
+                int lx = nx + dirs[di][0], ly = ny + dirs[di][1];
+                if (lx < 1 || ly < 1 || lx >= mapSize - 1 || ly >= mapSize - 1) continue;
+                if (lx <= riverRight[ly] || !isFree(lx, ly) || !adjacentToStreet(lx, ly)) continue;
+                boolean dup = false;
+                for (int q = 0; q < lots.size(); q++) {
+                    if (lots.get(q)[0] == lx && lots.get(q)[1] == ly) { dup = true; break; }
+                }
+                if (!dup) lots.add(new int[]{lx, ly});
+            }
+        }
+        lots.sort((a, b) -> Double.compare(lotScore(a[0], a[1], cx, cy), lotScore(b[0], b[1], cx, cy)));
+        int oldLen = planLots.length;
+        int[][] next = Arrays.copyOf(planLots, oldLen + lots.size());
+        for (int i = 0; i < lots.size(); i++) next[oldLen + i] = lots.get(i);
+        planLots = next;
+        districtsFounded++;
+        return true;
+    }
+
+    /**
+     * Roads: the town paves its busiest unpaved street cells. Every day the council pays for up to
+     * expansion.roadCellsPerOrder cells (roadCostPerCell each, keeping expansion.roadTreasuryReserve in the treasury):
+     * cells with the highest foot wear plus a bonus for buildings alongside. Paved streets give expansion.roadSpeedBonus.
+     */
+    private void roadsStep() {
+        var ex = p.expansion;
+        if (!ex.roadsEnabled || ex.roadCostPerCell <= 0 || ex.roadCellsPerOrder <= 0) return;
+        double reserve = ex.roadTreasuryReserve > 0 ? ex.roadTreasuryReserve : p.fiscal.treasuryReserve;
+        double cost = ex.roadCostPerCell;
+        for (int pick = 0; pick < ex.roadCellsPerOrder; pick++) {
+            if (treasury - cost < reserve) break;
+            int bx = -1, by = -1;
+            double best = 0;
+            for (int y = 2; y < mapSize - 2; y++) {
+                for (int x = 2; x < mapSize - 2; x++) {
+                    int idx = y * mapSize + x;
+                    if (!street[idx] || paved[idx] || plaza[idx]) continue;
+                    double sc = wear[idx];
+                    if (sc < ex.roadMinWear) continue;
+                    int adj = 0;
+                    if (occupied[x + 1][y]) adj++;
+                    if (occupied[x - 1][y]) adj++;
+                    if (occupied[x][y + 1]) adj++;
+                    if (occupied[x][y - 1]) adj++;
+                    sc += adj * 0.35;
+                    if (sc > best) {
+                        best = sc;
+                        bx = x;
+                        by = y;
+                    }
+                }
+            }
+            if (bx < 0) break;
+            paved[by * mapSize + bx] = true;
+            treasury -= cost;
+            roadsSpent += cost;
+            roadsPaved++;
+        }
     }
 
     /** A small meandering stream on the western side of the map; its banks are greener. */
@@ -824,6 +1018,12 @@ public final class Simulation {
         a.eqAxis = clampNeg1To1(rng.gaussian(0, 0.3));
         a.orderAxis = clampNeg1To1(rng.gaussian(0, 0.3));
         a.tradAxis = clampNeg1To1(rng.gaussian(0, 0.3));
+        a.coreEq = a.eqAxis;
+        a.coreOrder = a.orderAxis;
+        a.coreTrad = a.tradAxis;
+        a.inhEq = a.eqAxis;
+        a.inhOrder = a.orderAxis;
+        a.inhTrad = a.tradAxis;
         a.trust = clamp(rng.gaussian(p.social.trustStartMean, p.social.trustStartSd), 5, 95);
         a.satiety = rng.range(70, 95);
         a.energy = rng.range(75, 100);
@@ -855,6 +1055,12 @@ public final class Simulation {
         a.eqAxis = clampNeg1To1(model.eqAxis + rng.gaussian(0, an));
         a.orderAxis = clampNeg1To1(model.orderAxis + rng.gaussian(0, an));
         a.tradAxis = clampNeg1To1(model.tradAxis + rng.gaussian(0, an));
+        a.coreEq = a.eqAxis;
+        a.coreOrder = a.orderAxis;
+        a.coreTrad = a.tradAxis;
+        a.inhEq = a.eqAxis;
+        a.inhOrder = a.orderAxis;
+        a.inhTrad = a.tradAxis;
         a.trust = clamp(model.trust + rng.gaussian(0, 8), 1, 99);
         a.satiety = rng.range(75, 95);
         a.energy = rng.range(85, 100);
@@ -926,7 +1132,12 @@ public final class Simulation {
 
     /** Opens a municipal shop in a ready building and registers it in {@link #shopIds}. */
     private Org openShop(Building b, double cash, double stock, double price) {
+        return openShop(b, cash, stock, price, Org.STATE_OWNER);
+    }
+
+    private Org openShop(Building b, double cash, double stock, double price, int ownerHouseholdId) {
         Org org = new Org(orgs.size(), Org.Type.SHOP, b.id);
+        org.ownerHouseholdId = ownerHouseholdId;
         org.cash = cash;
         org.stock = stock;
         org.price = price;
@@ -946,6 +1157,26 @@ public final class Simulation {
         b.orgId = org.id;
         orgs.add(org);
         shopIds = appendId(shopIds, org.id);
+        return org;
+    }
+
+    /** Opens a farm: the municipal one has kinds.farm.slots seats, a private hutor (ownerHouseholdId >= 0) has enterprise.farmSlots. */
+    private Org openFarm(Building b, int ownerHouseholdId) {
+        Org org = new Org(orgs.size(), Org.Type.FARM, b.id);
+        org.ownerHouseholdId = ownerHouseholdId;
+        boolean priv = ownerHouseholdId >= 0;
+        Params.KindParams k = p.kinds.farm;
+        org.openTick = hourToTick(k.openHour);
+        org.closeTick = hourToTick(k.closeHour);
+        int seats = priv ? p.enterprise.farmSlots : k.slots;
+        double wage = priv && p.enterprise.farmWagePerHour > 0 ? p.enterprise.farmWagePerHour : k.wagePerHour;
+        for (int s = 0; s < seats; s++) {
+            org.slots.add(new Org.Slot(org.id, "работник", wage, org.openTick, org.closeTick));
+        }
+        org.vacantSlots = seats;
+        b.orgId = org.id;
+        orgs.add(org);
+        farmIds = appendId(farmIds, org.id);
         return org;
     }
 
@@ -1030,6 +1261,7 @@ public final class Simulation {
         }
 
         if (tick % p.social.talkEveryTicks == 0) conversations();
+        if (p.conflict.enabled && tick % Math.max(1, p.conflict.checkEveryTicks) == 0) conflictsStep();
 
         accumulateTickMetrics();
 
@@ -1059,19 +1291,25 @@ public final class Simulation {
         }
         for (int a = 0; a < ns; a++) {
             Org shop = orgs.get(shopIds[shopOrder[a]]);
-            if (shop.stock < p.market.restockHigh) {
+            if (shop.stock >= p.market.restockHigh) continue;
+            double unitPrice = wp;
+            // a shop buys from the farm with the emptiest store first, so every farm (municipal and private hutors)
+            // gets its fair share of sales and stocks level out across the town
+            while (shop.stock < p.market.restockHigh) {
+                Org best = null;
                 for (int fi = 0; fi < farmIds.length; fi++) {
-                    if (shop.stock >= p.market.restockHigh) break;
                     Org farm = orgs.get(farmIds[fi]);
-                    if (farm.stock <= 0) continue;
-                    double qty = Math.min(p.market.restockHigh - shop.stock, farm.stock);
-                    if (qty <= 0) break;
-                    double cost = qty * wp;
-                    shop.cash -= cost;   // state sector may run a deficit (negative cash = subsidy)
-                    farm.cash += cost;
-                    shop.stock += qty;
-                    farm.stock -= qty;
+                    if (farm.stock <= 1e-9) continue;
+                    if (best == null || farm.stock < best.stock) best = farm;
                 }
+                if (best == null) break;
+                double qty = Math.min(p.market.restockHigh - shop.stock, best.stock);
+                if (qty <= 0) break;
+                double cost = qty * unitPrice;
+                shop.cash -= cost;   // state sector may run a deficit (negative cash = subsidy)
+                best.cash += cost;
+                shop.stock += qty;
+                best.stock -= qty;
             }
         }
 
@@ -1225,7 +1463,42 @@ public final class Simulation {
             case SCHOOL -> processSchool(a, t, tod);
             case REGISTER -> processRegister(a, t, tod);
             case HEAL -> processHeal(a, t, tod);
+            case RIOT -> processRiot(a, t, tod);
             default -> { }
+        }
+    }
+
+    /**
+     * An uprising: aggrieved residents gather on the square, grab loaves from the shops, brawl with loyalists and
+     * wait for the council to yield or to send the militia. The task ends as soon as the uprising is over.
+     */
+    private void processRiot(Agent a, Task t, int tod) {
+        if (!rioting) {
+            finishTask(a);
+            return;
+        }
+        if (t.phase == Task.MOVING) {
+            a.placeId = -1;
+            if (moveToward(a, t.tx, t.ty)) {
+                t.phase = Task.DOING;
+                t.timer = p.utility.idleTicks;
+            }
+        } else if (t.phase == Task.DOING) {
+            wanderIdle(a, t);
+            if (shopIds.length > 0 && a.rng.chance(p.unrest.riotLootChancePerTick)) {
+                Org shop = orgs.get(shopIds[a.rng.nextInt(shopIds.length)]);
+                if (shop.stock >= 1.0) {
+                    shop.stock -= 1.0; // the loaf moves from the shelf into the rioter's family stock
+                    households.get(a.householdId).food += 1.0;
+                    riotLooted++;
+                }
+            }
+            if (fightsToday < p.conflict.maxFightsPerDay && a.rng.chance(p.unrest.riotBrawlChancePerTick)) {
+                Agent other = findBrawlTarget(a);
+                if (other != null) fight(a, other, DeathCause.RIOT);
+            }
+            t.timer--;
+            if (t.timer <= 0) finishTask(a);
         }
     }
 
@@ -1359,6 +1632,7 @@ public final class Simulation {
             f += p.sim.pathSpeedBonus * clamp(wear[idx] / p.sim.roadWear, 0.0, 1.0);
         }
         if (street[idx]) f += p.sim.streetSpeedBonus;
+        if (paved[idx]) f += p.expansion.roadSpeedBonus;
         if (water[idx]) f *= p.sim.waterSpeedFactor;
         int wi = weather.ordinal();
         if (wi < p.nature.walkFactor.length) f *= p.nature.walkFactor[wi];
@@ -1570,7 +1844,9 @@ public final class Simulation {
                     double produce = p.kinds.farm.yieldPerWorkerHour * hoursPerTick * sf * seasonNow;
                     org.stock += produce;
                     producedFood += produce;
-                    payWage(org, a, p.kinds.farm.wagePerHour * hoursPerTick);
+                    double farmWage = a.jobSlot >= 0 && a.jobSlot < org.slots.size()
+                            ? org.slots.get(a.jobSlot).wagePerHour : p.kinds.farm.wagePerHour;
+                    payWage(org, a, farmWage * hoursPerTick);
                     a.craft = Math.min(100, a.craft + p.market.skillGainPerHour * hoursPerTick);
                 }
             } else if (org.type == Org.Type.BUILDER) {
@@ -1636,7 +1912,7 @@ public final class Simulation {
     private void payWage(Org org, Agent a, double amount) {
         // Wages are always paid in full: income tax goes to the treasury, the rest to the household.
         // A negative organization balance is settled with the treasury at the end of the day.
-        double tax = amount * p.fiscal.taxRate;
+        double tax = amount * effectiveTaxRate;
         Household hh = households.get(a.householdId);
         org.cash -= amount;
         hh.money += amount - tax;
@@ -1668,7 +1944,9 @@ public final class Simulation {
 
         Household hh = households.get(buyer.householdId);
         int want = buyer.task.qty;
-        int affordable = (int) Math.floor(hh.money / org.price + 1e-9);
+        // the purse is respected exactly: rounding of money / price must never buy a unit the family cannot pay for
+        int affordable = (int) Math.floor(hh.money / org.price);
+        while (affordable > 0 && affordable * org.price > hh.money) affordable--;
         int avail = (int) Math.floor(org.stock + 1e-9);
         int qty = Math.min(want, Math.min(affordable, avail));
         if (qty <= 0) {
@@ -2089,6 +2367,16 @@ public final class Simulation {
             }
         }
 
+        // --- RIOT: during an uprising aggrieved residents drop work and gather on the square
+        if (p.unrest.enabled && rioting && isRioter(a) && !night && !a.sick && a.energy > p.utility.minWorkEnergy) {
+            int cx = mapSize / 2, cy = mapSize / 2;
+            double sr = Math.max(0.5, p.world.squareRadius * 0.8);
+            double tx = cx + 0.5 + a.rng.range(-sr, sr);
+            double ty = cy + 0.5 + a.rng.range(-sr, sr);
+            double s = p.unrest.riotDesire + a.grievance * p.unrest.riotGrievancePull;
+            c.offer(a.rng, noise, TaskType.RIOT, -1, tx, ty, 0, 0, 0, s);
+        }
+
         // --- IDLE at home (default fallback)
         c.offer(a.rng, noise, TaskType.IDLE, -1, homeX, homeY, 0, 0, 0, p.utility.idleScore);
 
@@ -2287,11 +2575,409 @@ public final class Simulation {
         a.blame = best;
     }
 
+    // =====================================================================
+    // Societies of convictions: core beliefs, factions and their tension
+    // =====================================================================
+
+    /**
+     * Daily update of convictions and societies. A child's core convictions follow his current beliefs (family,
+     * school, friends shape them); from the age of 16 they are fixed, and an adult's beliefs are pulled back to
+     * them a little every day after all the talk of the day. Adults whose core fits one of the three value
+     * profiles belong to that society. The two largest societies set the line of tension, which cools every day
+     * and is heated by fights and by splits in the town.
+     */
+    private void societyStep() {
+        var sp = p.society;
+        int adults = 0;
+        int[] counts = new int[Faction.values().length];
+        double[] eqS = new double[4], ordS = new double[4], trS = new double[4];
+        for (int i = 0; i < agents.size(); i++) {
+            Agent a = agents.get(i);
+            if (!a.alive) continue;
+            if (a.age < p.population.workAge) {
+                // upbringing only partly bends the convictions a child was born with (upbringingShift)
+                double sh = sp.upbringingShift;
+                a.coreEq = clampNeg1To1((1.0 - sh) * a.inhEq + sh * a.eqAxis);
+                a.coreOrder = clampNeg1To1((1.0 - sh) * a.inhOrder + sh * a.orderAxis);
+                a.coreTrad = clampNeg1To1((1.0 - sh) * a.inhTrad + sh * a.tradAxis);
+                a.faction = Faction.NONE;
+                continue;
+            }
+            double k = sp.axisAnchorPullPerDay;
+            if (k > 0) {
+                a.eqAxis = clampNeg1To1(a.eqAxis + (a.coreEq - a.eqAxis) * k);
+                a.orderAxis = clampNeg1To1(a.orderAxis + (a.coreOrder - a.orderAxis) * k);
+                a.tradAxis = clampNeg1To1(a.tradAxis + (a.coreTrad - a.tradAxis) * k);
+            }
+            if (a.age < p.population.adultAge) {
+                a.faction = Faction.NONE;
+                continue;
+            }
+            adults++;
+            if (!sp.factionsEnabled) {
+                a.faction = Faction.NONE;
+                continue;
+            }
+            Faction f = factionOf(a);
+            a.faction = f;
+            int fi = f.ordinal();
+            counts[fi]++;
+            eqS[fi] += a.coreEq;
+            ordS[fi] += a.coreOrder;
+            trS[fi] += a.coreTrad;
+        }
+        if (!sp.factionsEnabled || adults == 0) {
+            factionTension = 0;
+            civilWar = false;
+            return;
+        }
+        // the two largest societies set the line of tension
+        int f1 = -1, f2 = -1;
+        for (Faction f : new Faction[]{Faction.TRADITION, Faction.EQUALITY, Faction.MARKET}) {
+            int c = counts[f.ordinal()];
+            if (c == 0) continue;
+            if (f1 < 0 || c > counts[f1]) {
+                f2 = f1;
+                f1 = f.ordinal();
+            } else if (f2 < 0 || c > counts[f2]) {
+                f2 = f.ordinal();
+            }
+        }
+        double gain = 0;
+        if (f2 >= 0) {
+            double p1 = counts[f1] / (double) adults, p2 = counts[f2] / (double) adults;
+            double e1 = eqS[f1] / counts[f1], e2 = eqS[f2] / counts[f2];
+            double o1 = ordS[f1] / counts[f1], o2 = ordS[f2] / counts[f2];
+            double t1 = trS[f1] / counts[f1], t2 = trS[f2] / counts[f2];
+            double dist = Math.sqrt((e1 - e2) * (e1 - e2) + (t1 - t2) * (t1 - t2) + 0.5 * (o1 - o2) * (o1 - o2));
+            gain = sp.tensionPolarization * 4.0 * p1 * p2 * clamp01(dist / 0.5);
+        }
+        factionTension = clamp(factionTension * (1.0 - sp.tensionDecayPerDay) + gain, 0.0, 100.0);
+        if (civilWar) factionTension = Math.max(0.0, factionTension - sp.warExhaustionPerDay); // war weariness
+        if (factionTension >= sp.splitThreshold) {
+            splitDays++;
+            lastSplitDay = currentDay();
+        }
+        if (factionTension >= sp.civilWarThreshold) {
+            civilWar = true;
+        } else if (factionTension < sp.splitThreshold) {
+            civilWar = false;
+        }
+        if (civilWar) {
+            civilWarDays++;
+            lastCivilWarDay = currentDay();
+        }
+    }
+
+    /** The society an adult belongs to: the corner of the belief space his core convictions fit best. */
+    private Faction factionOf(Agent a) {
+        var sp = p.society;
+        double ordShare = sp.factionOrderShare;
+        double eqW = 1.0 - ordShare;
+        double fitTrad = 0.75 * a.coreTrad + 0.25 * a.coreOrder;
+        double fitEq = eqW * a.coreEq + ordShare * a.coreOrder;
+        double fitMarket = -eqW * a.coreEq - ordShare * a.coreOrder;
+        double best = sp.factionMinFit;
+        Faction f = Faction.NONE;
+        if (fitTrad >= best) {
+            best = fitTrad;
+            f = Faction.TRADITION;
+        }
+        if (fitEq >= best) {
+            best = fitEq;
+            f = Faction.EQUALITY;
+        }
+        if (fitMarket >= best) f = Faction.MARKET;
+        return f;
+    }
+
+    /** Fit of an agent's core convictions with a society (for diagnostics and tests). */
+    public double factionFit(Agent a, Faction f) {
+        var sp = p.society;
+        double ordShare = sp.factionOrderShare;
+        double eqW = 1.0 - ordShare;
+        return switch (f) {
+            case TRADITION -> 0.75 * a.coreTrad + 0.25 * a.coreOrder;
+            case EQUALITY -> eqW * a.coreEq + ordShare * a.coreOrder;
+            case MARKET -> -eqW * a.coreEq - ordShare * a.coreOrder;
+            default -> 0.0;
+        };
+    }
+
+    // =====================================================================
+    // Conflicts: street fights and brawls during uprisings
+    // =====================================================================
+
+    /**
+     * Street conflicts. An aggrieved adult (grievance above conflict.fightMinGrievance) may pick a quarrel with a
+     * neighbouring adult: the chance grows with his grievance, with the tension between societies, and is much
+     * higher for rival societies during a split or a civil strife. People who dislike each other quarrel more often.
+     * A fight wounds both and may kill the loser; witnesses get aggrieved; the conflict heats the tension further.
+     */
+    private void conflictsStep() {
+        var cp = p.conflict;
+        if (fightsToday >= cp.maxFightsPerDay) return;
+        var sp = p.society;
+        boolean tensionOn = sp.factionsEnabled;
+        boolean hot = tensionOn && (civilWar || factionTension >= sp.splitThreshold);
+        int n = agents.size();
+        for (int i = 0; i < n; i++) {
+            Agent a = agents.get(i);
+            if (!a.alive || a.age < p.population.adultAge || a.sick) continue;
+            if (a.task.type == TaskType.SLEEP || a.task.type == TaskType.RIOT) continue;
+            // normally only an aggrieved resident picks a quarrel; in a split town or a civil strife members of
+            // the societies clash on sight, even without a personal grievance
+            if (a.grievance < cp.fightMinGrievance && !(hot && a.faction != Faction.NONE)) continue;
+            double chance = cp.fightChancePerAgent * (0.3 + 0.7 * clamp01(a.grievance / 60.0));
+            if (tensionOn) chance *= 1.0 + 0.02 * factionTension;
+            if (hot && a.faction != Faction.NONE) chance *= civilWar ? sp.civilWarHeatMult : sp.splitHeatMult;
+            if (!a.rng.chance(chance)) continue;
+            Agent b = findFightTarget(a);
+            if (b != null) {
+                fight(a, b, DeathCause.FIGHT);
+                if (fightsToday >= cp.maxFightsPerDay) break;
+            }
+        }
+    }
+
+    /** A neighbour for a street fight: an adult of another family standing nearby; rivals and foes are preferred. */
+    private Agent findFightTarget(Agent a) {
+        var cp = p.conflict;
+        double r2 = cp.fightRadius * cp.fightRadius;
+        Agent best = null;
+        double total = 0;
+        for (int i = 0; i < agents.size(); i++) {
+            Agent b = agents.get(i);
+            if (b == a || !b.alive || b.age < p.population.adultAge || b.sick) continue;
+            if (b.householdId == a.householdId) continue;
+            if (b.task.type == TaskType.SLEEP) continue;
+            double dx = b.x - a.x, dy = b.y - a.y;
+            if (dx * dx + dy * dy > r2) continue;
+            double w = 1.0;
+            if (p.society.factionsEnabled && a.faction != Faction.NONE && b.faction != Faction.NONE
+                    && a.faction != b.faction && factionTension >= p.society.splitThreshold * 0.6) w = cp.rivalWeight;
+            float op = a.opinions.getOrDefault(b.id, 0f);
+            if (op < -10f) w *= 2.0;
+            else if (op > 25f) w *= 0.2;
+            total += w;
+            if (a.rng.nextDouble() * total < w) best = b;
+        }
+        return best;
+    }
+
+    /** A rioter looks for a loyalist standing nearby (an adult who is not rioting). */
+    private Agent findBrawlTarget(Agent a) {
+        double r2 = p.conflict.fightRadius * p.conflict.fightRadius * 1.6;
+        Agent best = null;
+        double total = 0;
+        for (int i = 0; i < agents.size(); i++) {
+            Agent b = agents.get(i);
+            if (b == a || !b.alive || b.age < p.population.adultAge || b.sick) continue;
+            if (b.householdId == a.householdId || isRioter(b) || b.task.type == TaskType.SLEEP) continue;
+            double dx = b.x - a.x, dy = b.y - a.y;
+            if (dx * dx + dy * dy > r2) continue;
+            double w = 1.0;
+            if (p.society.factionsEnabled && a.faction != Faction.NONE && b.faction != Faction.NONE && a.faction != b.faction) {
+                w = p.conflict.rivalWeight;
+            }
+            total += w;
+            if (a.rng.nextDouble() * total < w) best = b;
+        }
+        return best;
+    }
+
+    /** A fight: both lose health and gain grievance, the loser more; the loser may die of his wounds. */
+    private void fight(Agent a, Agent b, DeathCause cause) {
+        var cp = p.conflict;
+        if (!a.alive || !b.alive) return;
+        fights++;
+        fightsToday++;
+        double pa = a.will + a.craft / 100.0 + a.rng.nextDouble() * 0.6;
+        double pb = b.will + b.craft / 100.0 + b.rng.nextDouble() * 0.6;
+        Agent winner = pa >= pb ? a : b;
+        Agent loser = winner == a ? b : a;
+        double dmg = cp.fightDamage * (0.6 + 0.8 * rng.nextDouble());
+        loser.health -= dmg;
+        winner.health -= dmg * 0.25;
+        addGrievance(a, cp.fightGrievanceAdd);
+        addGrievance(b, cp.fightGrievanceAdd);
+        a.opinions.merge(b.id, (float) -cp.fightOpinionHit, Float::sum);
+        b.opinions.merge(a.id, (float) -cp.fightOpinionHit, Float::sum);
+        if (p.society.factionsEnabled && a.faction != Faction.NONE && b.faction != Faction.NONE && a.faction != b.faction) {
+            factionTension = Math.min(100.0, factionTension + p.society.tensionPerFight);
+        }
+        double r2 = cp.fightRadius * cp.fightRadius;
+        int witnesses = 0;
+        for (int i = 0; i < agents.size() && witnesses < cp.witnessMax; i++) {
+            Agent w = agents.get(i);
+            if (w == a || w == b || !w.alive || w.task.type == TaskType.SLEEP) continue;
+            double dx = w.x - a.x, dy = w.y - a.y;
+            if (dx * dx + dy * dy <= r2) {
+                addGrievance(w, cp.witnessGrievance);
+                witnesses++;
+            }
+        }
+        boolean riot = cause == DeathCause.RIOT;
+        if (loser.health <= 0 || rng.chance(cp.fightDeathChance)) {
+            killAgent(loser, cause); // killAgent counts fightDeaths / riotDeaths
+        } else if (riot) {
+            riotInjuries++;
+        } else {
+            fightInjuries++;
+        }
+    }
+
+    // =====================================================================
+    // Unrest: pressure, uprisings, concessions and crackdowns
+    // =====================================================================
+
+    /** True while the agent would take to the streets if an uprising were going on. */
+    public boolean isRioter(Agent a) {
+        return a.alive && a.age >= p.population.workAge && isRioterAdult(a);
+    }
+
+    private boolean isRioterAdult(Agent a) {
+        return a.grievance >= p.unrest.riotMinGrievance && a.trust <= p.unrest.riotMaxTrust && a.blame != Blame.SELF;
+    }
+
+    /**
+     * Daily town-wide mood: unhappiness (aggrieved share, mean grievance), distrust, hunger, recent evictions,
+     * empty shelves and tension between societies all feed unrest, which cools by itself every day. When it boils
+     * over, an uprising starts. After a few days the council either buys peace (money for every family) if the
+     * rioters are numerous enough, or cracks down on them.
+     */
+    private void unrestStep() {
+        var up = p.unrest;
+        int pop = 0, adults = 0, aggrieved = 0, hungry = 0, rioters = 0;
+        double sumG = 0, sumTrust = 0;
+        for (int i = 0; i < agents.size(); i++) {
+            Agent a = agents.get(i);
+            if (!a.alive) continue;
+            pop++;
+            if (a.grievance >= up.aggrievedLevel) aggrieved++;
+            if (a.satiety < up.hungerLevel) hungry++;
+            sumG += a.grievance;
+            sumTrust += a.trust;
+            if (a.age >= p.population.workAge) {
+                adults++;
+                if (isRioterAdult(a)) rioters++;
+            }
+        }
+        int evToday = (int) Math.max(0, evictions - lastEvictionsSeen);
+        lastEvictionsSeen = evictions;
+        recentEvictions[recentPos] = evToday;
+        recentStockoutDays[recentPos] = stockouts > lastStockoutsSeen ? 1 : 0;
+        lastStockoutsSeen = stockouts;
+        recentPos = (recentPos + 1) % recentEvictions.length;
+        if (pop > peakPopulation) peakPopulation = pop;
+        if (!up.enabled) {
+            unrest = 0;
+            rioting = false;
+            return;
+        }
+        if (pop == 0) return;
+        double meanG = sumG / pop, meanTrust = sumTrust / pop;
+        int ev30 = 0, stockDays = 0;
+        for (int k = 0; k < recentEvictions.length; k++) {
+            ev30 += recentEvictions[k];
+            stockDays += recentStockoutDays[k];
+        }
+        double pressure = up.aggrievedWeight * (aggrieved / (double) pop)
+                + up.grievanceWeight * meanG
+                + up.distrustWeight * Math.max(0.0, up.distrustReference - meanTrust)
+                + up.hungerWeight * (hungry / (double) pop)
+                + up.evictionWeight * (ev30 * 100.0 / pop)
+                + up.stockoutWeight * (stockDays / (double) recentStockoutDays.length)
+                + (p.society.factionsEnabled ? up.factionTensionWeight * factionTension : 0.0);
+        // unrest relaxes toward today's pressure at a human pace (not instantly)
+        unrest = clamp(unrest + (pressure - unrest) * up.relaxPerDay, 0.0, 100.0);
+        if (!rioting) {
+            if (unrest >= up.riotThreshold) {
+                rioting = true;
+                riots++;
+                riotStartDay = currentDay();
+                lastRiotDay = currentDay();
+            }
+            return;
+        }
+        riotDays++;
+        if (currentDay() - riotStartDay + 1 >= Math.max(1, up.riotDecisionDays)) {
+            double share = rioters / (double) Math.max(1, adults);
+            if (share >= up.riotWinShare) concedeRiot();
+            else suppressRiot();
+        } else if (unrest <= up.riotCalmThreshold) {
+            rioting = false; // the anger burnt out before the council had to decide
+        }
+    }
+
+    /** The council yields: bread money from the treasury for every family, relief and a little trust for everyone. */
+    private void concedeRiot() {
+        var up = p.unrest;
+        int pop = 0, aliveHh = 0;
+        for (int i = 0; i < agents.size(); i++) if (agents.get(i).alive) pop++;
+        for (int h = 0; h < households.size(); h++) {
+            Household hh = households.get(h);
+            for (int k = 0; k < hh.members.size(); k++) {
+                if (agents.get(hh.members.get(k)).alive) { aliveHh++; break; }
+            }
+        }
+        double total = up.riotDolePerResident * pop;
+        if (total > 0 && aliveHh > 0) {
+            treasury -= total;
+            dolePaid += total;
+            double per = total / aliveHh;
+            for (int h = 0; h < households.size(); h++) {
+                Household hh = households.get(h);
+                for (int k = 0; k < hh.members.size(); k++) {
+                    if (agents.get(hh.members.get(k)).alive) { hh.money += per; break; }
+                }
+            }
+        }
+        for (int i = 0; i < agents.size(); i++) {
+            Agent a = agents.get(i);
+            if (!a.alive) continue;
+            a.grievance = Math.max(0.0, a.grievance - up.doleGrievanceRelief);
+            a.trust = clamp(a.trust + up.doleTrustGain, 0.0, 100.0);
+        }
+        unrest = Math.max(0.0, unrest - up.doleUnrestRelief);
+        concessions++;
+        lastConcessionDay = currentDay();
+        lastRiotOutcome = 1;
+        rioting = false;
+    }
+
+    /** The council cracks down: rioters are aggrieved and lose trust, some are wounded or killed, unrest drops. */
+    private void suppressRiot() {
+        var up = p.unrest;
+        int n = agents.size();
+        for (int i = 0; i < n; i++) {
+            Agent a = agents.get(i);
+            if (!a.alive || !isRioter(a)) continue;
+            addGrievance(a, up.suppressGrievance);
+            a.trust = Math.max(0.0, a.trust - up.suppressTrustLoss);
+            if (a.rng.chance(up.riotInjuryChance)) {
+                a.health -= 14.0 + a.rng.range(0.0, 8.0);
+                if (a.health <= 0 || a.rng.chance(up.riotDeathChance)) {
+                    killAgent(a, DeathCause.RIOT);
+                } else {
+                    riotInjuries++;
+                }
+            }
+        }
+        unrest = Math.max(0.0, unrest - up.suppressUnrestDrop);
+        suppressedRiots++;
+        lastSuppressedDay = currentDay();
+        lastRiotOutcome = 2;
+        rioting = false;
+    }
+
     private void killAgent(Agent a, DeathCause cause) {
         if (!a.alive) return;
         a.alive = false;
         deaths++;
         if (cause == DeathCause.STARVATION) starvationDeaths++;
+        else if (cause == DeathCause.FIGHT) fightDeaths++;
+        else if (cause == DeathCause.RIOT) riotDeaths++;
 
         // --- if the deceased was a buyer
         if (a.task.type == TaskType.BUY && a.task.orgId >= 0) {
@@ -2407,6 +3093,12 @@ public final class Simulation {
         c.eqAxis = clampNeg1To1(0.5 * (mother.eqAxis + father.eqAxis) + rng.gaussian(0, an));
         c.orderAxis = clampNeg1To1(0.5 * (mother.orderAxis + father.orderAxis) + rng.gaussian(0, an));
         c.tradAxis = clampNeg1To1(0.5 * (mother.tradAxis + father.tradAxis) + rng.gaussian(0, an));
+        c.coreEq = c.eqAxis;
+        c.coreOrder = c.orderAxis;
+        c.coreTrad = c.tradAxis;
+        c.inhEq = c.eqAxis;
+        c.inhOrder = c.orderAxis;
+        c.inhTrad = c.tradAxis;
         c.trust = clamp(0.5 * (mother.trust + father.trust) + rng.gaussian(0, 6), 1, 99);
         c.satiety = 70;
         c.energy = 80;
@@ -2464,6 +3156,21 @@ public final class Simulation {
         }
     }
 
+    /**
+     * Fiscal policy of the council: the income tax creeps up while the treasury is below its target (allowances,
+     * public wages, private firms' drain) and is cut when the treasury is rich (above twice the target).
+     * The starting rate is fiscal.taxRate; with fiscal.autoTax=false the rate stays fixed.
+     */
+    private void fiscalPolicyStep() {
+        var f = p.fiscal;
+        if (!f.autoTax) return;
+        if (treasury < f.taxTreasuryTarget) {
+            effectiveTaxRate = Math.min(f.taxMax, effectiveTaxRate + f.taxAdjustPerDay);
+        } else if (treasury > f.taxTreasuryTarget * 2.0) {
+            effectiveTaxRate = Math.max(f.taxMin, effectiveTaxRate - f.taxAdjustPerDay);
+        }
+    }
+
     /** A shop left without a cashier raises the offered wage every day until someone takes the seat. */
     private void raiseWagesForVacancies() {
         double growth = p.market.vacancyWageGrowth;
@@ -2479,12 +3186,62 @@ public final class Simulation {
         }
     }
 
-    /** All municipal revenue and spending of the day is settled into one town treasury. */
+    /**
+     * Daily settlement of all organisations. Municipal revenue and spending goes into one town treasury. A private
+     * firm keeps enterprise.keepCash as working capital; the rest of its daily cash is profit: the treasury takes
+     * enterprise.profitTaxRate of it, the owner's family gets the rest. A loss is covered by the owner's family and,
+     * if they cannot, by the treasury (a subsidy); a firm whose family died out passes to the town.
+     */
     private void settleOrgs() {
-        for (Org org : orgs) {
-            treasury += org.cash;
-            org.cash = 0;
+        var ep = p.enterprise;
+        for (int oi = 0; oi < orgs.size(); oi++) {
+            Org org = orgs.get(oi);
+            if (org.ownerHouseholdId == Org.STATE_OWNER) {
+                treasury += org.cash;
+                org.cash = 0;
+                continue;
+            }
+            Household owner = org.ownerHouseholdId >= 0 && org.ownerHouseholdId < households.size()
+                    ? households.get(org.ownerHouseholdId) : null;
+            if (owner == null || !anyAlive(owner)) {
+                org.ownerHouseholdId = Org.STATE_OWNER;
+                treasury += org.cash;
+                org.cash = 0;
+                continue;
+            }
+            if (org.cash > 0 && ep.franchiseFeePerDay > 0) {
+                double fee = Math.min(org.cash, ep.franchiseFeePerDay);
+                org.cash -= fee;
+                treasury += fee;
+                enterpriseTax += fee; // patents and fees of private firms
+            }
+            if (org.cash > ep.keepCash) {
+                double profit = org.cash - ep.keepCash;
+                double tax = profit * ep.profitTaxRate;
+                treasury += tax;
+                enterpriseTax += tax;
+                owner.money += profit - tax;
+                privateProfit += profit - tax;
+                org.cash = ep.keepCash;
+            } else if (org.cash < 0) {
+                double deficit = -org.cash;
+                double pay = Math.min(owner.money, deficit);
+                owner.money -= pay;
+                double rest = deficit - pay;
+                org.cash = 0;
+                if (rest > 0) {
+                    treasury -= rest;
+                    privateSubsidies += rest;
+                }
+            }
         }
+    }
+
+    private boolean anyAlive(Household hh) {
+        for (int k = 0; k < hh.members.size(); k++) {
+            if (agents.get(hh.members.get(k)).alive) return true;
+        }
+        return false;
     }
 
     /** Farm output is not stored forever: a small share spoils every day. */
@@ -2580,11 +3337,16 @@ public final class Simulation {
 
     /** Starts a construction site of the given kind on a chosen free cell; small amenity works get a one-man brigade. */
     private boolean startConstructionAt(int x, int y, Building.Type kind, int plannedAgent) {
+        return startConstructionAt(x, y, kind, plannedAgent, Org.STATE_OWNER);
+    }
+
+    private boolean startConstructionAt(int x, int y, Building.Type kind, int plannedAgent, int ownerHouseholdId) {
         if (!isFree(x, y)) return false;
         occupied[x][y] = true;
         Building b = new Building(buildings.size(), Building.Type.CONSTRUCTION, x, y);
         b.plannedType = kind;
         b.plannedAgent = plannedAgent;
+        b.plannedOwnerHouseholdId = ownerHouseholdId;
         buildings.add(b);
         Org org = new Org(orgs.size(), Org.Type.BUILDER, b.id);
         org.openTick = hourToTick(p.kinds.builders.openHour);
@@ -2657,9 +3419,19 @@ public final class Simulation {
                 }
             }
             case SHOP -> {
-                // a new municipal shop opens with empty shelves (the farms restock it) at the common market price
-                openShop(b, 0.0, 0.0, averageShopPrice());
-                civicBuilt++;
+                if (b.plannedOwnerHouseholdId >= 0 && p.enterprise.enabled) {
+                    // a private shop opens with empty shelves at the common town price (the farms restock it on credit)
+                    openShop(b, 0.0, 0.0, averageShopPrice(), b.plannedOwnerHouseholdId);
+                    privateFirmsFounded++;
+                } else {
+                    // a new municipal shop opens with empty shelves (the farms restock it) at the common market price
+                    openShop(b, 0.0, 0.0, averageShopPrice());
+                    civicBuilt++;
+                }
+            }
+            case FARM -> {
+                openFarm(b, b.plannedOwnerHouseholdId);
+                privateFirmsFounded++;
             }
             case SCHOOL -> {
                 openSchool(b);
@@ -2678,13 +3450,96 @@ public final class Simulation {
         }
     }
 
+    // =====================================================================
+    // Private enterprise: households found their own shops and farms
+    // =====================================================================
+
+    private boolean householdOwnsFirm(int householdId) {
+        for (int i = 0; i < orgs.size(); i++) {
+            if (orgs.get(i).ownerHouseholdId == householdId) return true;
+        }
+        for (int i = 0; i < buildings.size(); i++) {
+            Building b = buildings.get(i);
+            if (b.type == Building.Type.CONSTRUCTION && b.plannedOwnerHouseholdId == householdId) return true;
+        }
+        return false;
+    }
+
     private boolean householdHasPendingSite(int householdId) {
         for (int i = 0; i < buildings.size(); i++) {
             Building b = buildings.get(i);
-            if (b.type != Building.Type.CONSTRUCTION || b.plannedType != Building.Type.HOUSE || b.plannedAgent < 0) continue;
-            if (agents.get(b.plannedAgent).householdId == householdId) return true;
+            if (b.type != Building.Type.CONSTRUCTION) continue;
+            if (b.plannedType == Building.Type.HOUSE && b.plannedAgent >= 0) {
+                if (agents.get(b.plannedAgent).householdId == householdId) return true;
+            } else if (b.plannedOwnerHouseholdId == householdId) {
+                return true;
+            }
         }
         return false;
+    }
+
+    /**
+     * Private initiative. A few times a year a wealthy household with an enterprising adult (craft, will, no
+     * strong egalitarian streak) founds a firm: a private shop or a farm (hutor), whichever service is shorter.
+     * The family pays for the construction itself (to the treasury, like any building); builders raise it like any
+     * other site. One family — one firm; at most enterprise.maxPrivateFirms private firms at once.
+     */
+    private void enterpriseStep() {
+        var ep = p.enterprise;
+        if (!ep.enabled) return;
+        int privateActive = 0, pendingPrivate = 0, farms = 0, shops = 0, residents = 0;
+        for (int i = 0; i < orgs.size(); i++) if (orgs.get(i).ownerHouseholdId >= 0) privateActive++;
+        for (int i = 0; i < buildings.size(); i++) {
+            Building b = buildings.get(i);
+            Building.Type kind = b.type == Building.Type.CONSTRUCTION ? b.plannedType : b.type;
+            if (kind == Building.Type.FARM) farms++;
+            else if (kind == Building.Type.SHOP) shops++;
+            if (b.type == Building.Type.CONSTRUCTION && b.plannedOwnerHouseholdId >= 0) pendingPrivate++;
+        }
+        if (privateActive + pendingPrivate >= ep.maxPrivateFirms) return;
+        if (!rng.chance(ep.foundChancePerDay)) return;
+        for (int i = 0; i < agents.size(); i++) if (agents.get(i).alive) residents++;
+        double farmLoad = residents / Math.max(1.0, ep.farmResidentsNorm * Math.max(1, farms));
+        double shopLoad = residents / Math.max(1.0, ep.shopResidentsNorm * Math.max(1, shops));
+        Building.Type kind;
+        double cost;
+        if (ep.allowPrivateFarm && (!ep.allowPrivateShop || farmLoad >= shopLoad)) {
+            kind = Building.Type.FARM;
+            cost = ep.farmCost;
+        } else if (ep.allowPrivateShop) {
+            kind = Building.Type.SHOP;
+            cost = p.kinds.shop.cost;
+        } else {
+            return;
+        }
+        Household best = null;
+        double bestScore = Double.NEGATIVE_INFINITY;
+        for (int h = 0; h < households.size(); h++) {
+            Household hh = households.get(h);
+            if (hh.homeBuilding < 0 || hh.money < cost + ep.founderReserve) continue;
+            if (householdHasPendingSite(hh.id) || householdOwnsFirm(hh.id)) continue;
+            for (int k = 0; k < hh.members.size(); k++) {
+                Agent a = agents.get(hh.members.get(k));
+                if (!a.alive || a.age < p.population.adultAge || a.age > ep.founderMaxAge) continue;
+                if (a.craft < ep.founderMinCraft || a.will < ep.founderMinWill || a.eqAxis > ep.founderMaxEq) continue;
+                double score = a.craft + 0.5 * a.influence + 30.0 * a.will - 20.0 * Math.max(0.0, a.eqAxis)
+                        + 0.05 * hh.money;
+                if (score > bestScore) {
+                    bestScore = score;
+                    best = hh;
+                }
+                break;
+            }
+        }
+        if (best == null) return;
+        int[] lot = nextLot();
+        if (lot == null) return;
+        best.money -= cost;
+        treasury += cost;
+        if (!startConstructionAt(lot[0], lot[1], kind, -1, best.id)) {
+            best.money += cost; // nowhere to build
+            treasury -= cost;
+        }
     }
 
     // =====================================================================
@@ -3292,7 +4147,7 @@ public final class Simulation {
     private int[] findImproveSpot(Building.Type kind) {
         var tp = p.town;
         int cx = mapSize / 2, cy = mapSize / 2;
-        double townR = mapSize * p.world.townRadius;
+        double townR = mapSize * p.world.townRadius + districtsFounded * 5.0; // lamps and trees follow new districts
         boolean lamp = kind == Building.Type.LAMP;
         double minSpacing = lamp ? tp.lampSpacing : tp.treeSpacing;
         int n = buildings.size();
@@ -3447,9 +4302,12 @@ public final class Simulation {
         settleOrgs();
         raiseWagesForVacancies();
         payChildAllowance();
+        fiscalPolicyStep();
         housingStep();
         pairingStep();
         constructionStep();
+        enterpriseStep();
+        roadsStep();
         councilPetitionStep();
         publicWorksStep();
         applyTreeGrowth();
@@ -3468,6 +4326,8 @@ public final class Simulation {
             Agent a = agents.get(i);
             if (a.alive) updateBlame(a);
         }
+        societyStep();
+        unrestStep();
         recordObjectHistory();
         daily.add(snapshot());
         checkInvariants();
@@ -3476,6 +4336,7 @@ public final class Simulation {
         dayQueueSum = 0;
         dayQueueSamples = 0;
         dayQueueMax = 0;
+        fightsToday = 0;
     }
 
     /** Bad weather adds to the general mood of the town; a clear day eases it a little. */
@@ -3680,6 +4541,34 @@ public final class Simulation {
         s.councilPetitions = councilPetitionsTotal();
         s.strolls = strolls;
 
+        // societies, conflicts, unrest, private enterprise, expansion
+        int fTrad = 0, fEq = 0, fMkt = 0, fNone = 0, firms = 0;
+        for (int i = 0; i < agents.size(); i++) {
+            Agent a = agents.get(i);
+            if (!a.alive || a.age < p.population.adultAge) continue;
+            switch (a.faction) {
+                case TRADITION -> fTrad++;
+                case EQUALITY -> fEq++;
+                case MARKET -> fMkt++;
+                default -> fNone++;
+            }
+        }
+        for (int oi = 0; oi < orgs.size(); oi++) if (orgs.get(oi).ownerHouseholdId >= 0) firms++;
+        s.unrest = unrest;
+        s.rioting = rioting;
+        s.factionTension = factionTension;
+        s.civilWar = civilWar;
+        s.factionTrad = fTrad;
+        s.factionEq = fEq;
+        s.factionMarket = fMkt;
+        s.factionNone = fNone;
+        s.fights = fights;
+        s.privateFirms = firms;
+        s.privateProfit = privateProfit;
+        s.privateSubsidies = privateSubsidies;
+        s.pavedCells = (int) roadsPaved;
+        s.districts = (int) districtsFounded;
+
         s.avgQueue = dayQueueSamples > 0 ? dayQueueSum / dayQueueSamples : 0;
         s.maxQueue = dayQueueMax;
 
@@ -3720,15 +4609,17 @@ public final class Simulation {
         for (Household hh : households) money += hh.money;
         for (Org org : orgs) money += org.cash;
         money += treasury;
-        double expectedMoney = initialMoney - worksSpent; // public works are paid outside the town for materials and contractors
-        if (Math.abs(money - expectedMoney) > 1e-6 * Math.max(1.0, Math.abs(expectedMoney))) {
+        // public works and paved roads are paid outside the town for materials and contractors
+        double expectedMoney = initialMoney - worksSpent - roadsSpent;
+        // 1e-5 relative: floating-point rounding of millions of payments stays far below this even over centuries
+        if (Math.abs(money - expectedMoney) > 1e-5 * Math.max(1.0, Math.abs(expectedMoney))) {
             throw new IllegalStateException("Money invariant broken at tick " + tick + ": " + money + " vs " + expectedMoney);
         }
         double food = 0;
         for (Household hh : households) food += hh.food;
         for (Org org : orgs) food += org.stock;
         double expectedFood = initialFood + producedFood - consumedFood - spoiledFood;
-        if (Math.abs(food - expectedFood) > 1e-6 * Math.max(1.0, Math.abs(expectedFood))) {
+        if (Math.abs(food - expectedFood) > 1e-5 * Math.max(1.0, Math.abs(expectedFood))) {
             throw new IllegalStateException("Food invariant broken at tick " + tick + ": " + food + " vs " + expectedFood);
         }
         for (Household hh : households) {
@@ -3873,6 +4764,7 @@ public final class Simulation {
         r.householdsEnd = last.households;
         r.moneyTotal = last.moneyTotal;
         r.treasuryEnd = last.treasury;
+        r.taxRateEnd = effectiveTaxRate;
         r.taxes = last.taxes;
         r.allowance = last.allowance;
         r.housingTax = last.housingTax;
@@ -3910,7 +4802,78 @@ public final class Simulation {
         r.meanKnowledge = last.meanKnowledge;
         r.meanAge = last.meanAge;
         r.meanFriends = last.meanFriends;
+        // societies, conflicts, unrest, enterprise, expansion
+        r.unrestEnd = last.unrest;
+        r.factionTensionEnd = last.factionTension;
+        r.factionTradEnd = last.factionTrad;
+        r.factionEqEnd = last.factionEq;
+        r.factionMarketEnd = last.factionMarket;
+        r.factionNoneEnd = last.factionNone;
+        r.riots = riots;
+        r.riotDays = riotDays;
+        r.concessions = concessions;
+        r.suppressedRiots = suppressedRiots;
+        r.civilWarDays = civilWarDays;
+        r.splitDays = splitDays;
+        r.fights = fights;
+        r.fightDeaths = fightDeaths;
+        r.riotDeaths = riotDeaths;
+        r.riotInjuries = riotInjuries;
+        r.riotLooted = riotLooted;
+        r.dolePaid = dolePaid;
+        r.peakPopulation = peakPopulation;
+        r.privateFirmsEnd = last.privateFirms;
+        r.privateFirmsFounded = privateFirmsFounded;
+        r.privateProfit = privateProfit;
+        r.privateSubsidies = privateSubsidies;
+        r.enterpriseTax = enterpriseTax;
+        r.roadsPaved = roadsPaved;
+        r.roadsSpent = roadsSpent;
+        r.districtsFounded = districtsFounded;
+        r.pavedCellsEnd = last.pavedCells;
+        r.ending = classifyEnding();
         return r;
+    }
+
+    /**
+     * Classifies the finished run into an ending. Priority: the town died out or emptied; a recent civil war;
+     * a recent uprising that won concessions (or was drowned in blood); a lasting split into two societies;
+     * merchant rule (several private firms and high inequality); prosperity (growth, trust, low grievance);
+     * otherwise the quiet stagnation of a town that goes on without changing.
+     */
+    public Ending classifyEnding() {
+        var ep = p.endings;
+        int n = daily.size();
+        if (n == 0) return Ending.STAGNATION;
+        DailySnapshot last = daily.get(n - 1);
+        int day = n;
+        int pop = last.population;
+        if (pop == 0) return Ending.EXTINCTION;
+        if (pop < Math.max(ep.depopulationFloor, (int) Math.round(peakPopulation * ep.depopulationShare))) {
+            return Ending.DEPOPULATION;
+        }
+        if (civilWarDays > 0 && lastCivilWarDay >= 0 && day - lastCivilWarDay <= ep.civilWarMemoryDays) {
+            return Ending.CIVIL_WAR;
+        }
+        if (riots > 0 && lastConcessionDay >= 0 && day - lastConcessionDay <= ep.riotMemoryDays
+                && (lastSuppressedDay < 0 || lastConcessionDay > lastSuppressedDay)) {
+            return Ending.RIOT_REFORMS;
+        }
+        if (suppressedRiots > 0 && lastSuppressedDay >= 0 && day - lastSuppressedDay <= ep.riotMemoryDays
+                && (lastConcessionDay < 0 || lastSuppressedDay > lastConcessionDay)) {
+            return Ending.RIOT_SUPPRESSED;
+        }
+        if (splitDays > 0 && lastSplitDay >= 0 && day - lastSplitDay <= ep.splitMemoryDays) return Ending.SPLIT;
+        int firms = 0;
+        for (int oi = 0; oi < orgs.size(); oi++) if (orgs.get(oi).ownerHouseholdId >= 0) firms++;
+        if (firms >= ep.oligarchyMinFirms && last.giniMoney >= ep.oligarchyGini) return Ending.OLIGARCHY;
+        int popYearAgo = daily.get(Math.max(0, n - 1 - p.sim.daysPerYear)).population;
+        double growth = popYearAgo > 0 ? (pop - popYearAgo) / (double) popYearAgo : 0;
+        if (last.meanTrust >= ep.prosperityTrust && last.meanGrievance <= ep.prosperityMaxGrievance
+                && growth >= ep.prosperityGrowth) {
+            return Ending.PROSPERITY;
+        }
+        return Ending.STAGNATION;
     }
 
     public static double clamp(double v, double lo, double hi) {

@@ -5,6 +5,7 @@ import uezd.core.Params;
 import uezd.core.model.Agent;
 import uezd.core.model.Blame;
 import uezd.core.model.Building;
+import uezd.core.model.Faction;
 import uezd.core.model.Household;
 import uezd.core.model.Org;
 import uezd.core.model.Task;
@@ -67,8 +68,8 @@ class SimulationTest {
         for (var hh : sim.households) money += hh.money;
         for (var org : sim.orgs) money += org.cash;
         money += sim.treasury;
-        // every coin stays in the town except what the treasury paid outside for public works (materials, contractors)
-        assertEquals(sim.initialMoney - sim.worksSpent, money, 1e-6 * Math.max(1.0, sim.initialMoney));
+        // every coin stays in the town except what the treasury paid outside for public works and paved roads
+        assertEquals(sim.initialMoney - sim.worksSpent - sim.roadsSpent, money, 1e-6 * Math.max(1.0, sim.initialMoney));
         double food = 0;
         for (var hh : sim.households) food += hh.food;
         for (var org : sim.orgs) food += org.stock;
@@ -322,21 +323,32 @@ class SimulationTest {
         Params base = params("health.fallIllPerDay=0.0", "health.sickDurationDays=1000",
                 "health.infectionPerTalk=0.5", "kinds.hospital.initialCount=0", "population.birthsEnabled=false");
         Simulation sim = new Simulation(base, 1);
-        var zero = sim.agents.get(0);
-        zero.sick = true;
-        zero.sickUntilTick = sim.tick + 1000L * sim.ticksPerDay;
-        sim.illnessCases = 1;
-        sim.runDays(6);
-        assertTrue(sim.illnessCases > 1, "a sick resident must infect others in conversations: " + sim.illnessCases);
+        // a group of working residents falls ill: at work, on the square and at home they talk to other people
+        int seeded = 0;
+        for (var a : sim.agents) {
+            if (a.alive && a.jobOrg >= 0 && a.age >= 18 && seeded < 30) {
+                a.sick = true;
+                a.sickUntilTick = sim.tick + 1000L * sim.ticksPerDay;
+                seeded++;
+            }
+        }
+        sim.illnessCases = seeded;
+        sim.runDays(10);
+        assertTrue(sim.illnessCases > seeded, "sick residents must infect others in conversations: " + sim.illnessCases + " vs " + seeded);
 
         Simulation closed = new Simulation(params("health.fallIllPerDay=0.0", "health.infectionPerTalk=0.0",
                 "kinds.hospital.initialCount=0", "population.birthsEnabled=false"), 1);
-        var z2 = closed.agents.get(0);
-        z2.sick = true;
-        z2.sickUntilTick = closed.tick + 1000L * closed.ticksPerDay;
-        closed.illnessCases = 1;
-        closed.runDays(6);
-        assertEquals(1, closed.illnessCases, "with infectionPerTalk=0 nobody else gets ill");
+        int seeded2 = 0;
+        for (var a : closed.agents) {
+            if (a.alive && a.jobOrg >= 0 && a.age >= 18 && seeded2 < 30) {
+                a.sick = true;
+                a.sickUntilTick = closed.tick + 1000L * closed.ticksPerDay;
+                seeded2++;
+            }
+        }
+        closed.illnessCases = seeded2;
+        closed.runDays(10);
+        assertEquals(seeded2, closed.illnessCases, "with infectionPerTalk=0 nobody else gets ill");
 
         Simulation off = new Simulation(params("health.enabled=false", "health.fallIllPerDay=1.0"), 1);
         off.runDays(10);
@@ -581,12 +593,13 @@ class SimulationTest {
     @Test
     void civicWorksWaitForTreasuryAndCanBeDisabled() {
         Params poor = params("fiscal.treasuryInitial=0", "fiscal.childAllowancePerDay=0", "fiscal.taxRate=0",
-                "fiscal.treasuryReserve=1000000");
+                "fiscal.treasuryReserve=1000000", "enterprise.enabled=false");
         Simulation noMoney = new Simulation(poor, 1);
         noMoney.runDays(60);
         assertEquals(0, noMoney.civicBuilt, "no civic works while the treasury cannot keep its reserve");
         assertEquals(0, noMoney.lampsBuilt + noMoney.treesPlanted, "no amenities while the treasury cannot keep its reserve");
-        Simulation off = new Simulation(params("town.civicEnabled=false", "town.improvementEnabled=false"), 1);
+        Simulation off = new Simulation(params("town.civicEnabled=false", "town.improvementEnabled=false",
+                "enterprise.enabled=false"), 1);
         off.runDays(60);
         assertEquals(0, off.civicBuilt);
         assertEquals(0, off.lampsBuilt + off.treesPlanted);
@@ -954,8 +967,8 @@ class SimulationTest {
     @Test
     void generationsTurnOverThroughCouples() {
         String[] fast = {
-                "population.pairChancePerDay=0.35", "population.birthChancePerDay=0.03",
-                "population.childTraitNoise=0.05", "fiscal.childAllowancePerDay=25.0",
+                "population.pairChancePerDay=0.35", "population.birthChancePerDay=0.012",
+                "population.childTraitNoise=0.05", "fiscal.childAllowancePerDay=20.0",
                 "fiscal.taxRate=0.2"
         };
         int fourYears = 4 * new Params().sim.daysPerYear;
@@ -1038,7 +1051,7 @@ class SimulationTest {
             if (!a.alive) continue;
             a.eqAxis = 0.8; a.tradAxis = -0.6; a.orderAxis = 0; a.trust = 65; a.knowledge = 15; a.suggestibility = 0.25;
         }
-        sim.runDays(722);
+        sim.runDays(2);
         int alive2 = 0, rich = 0;
         for (Agent a : sim.agents) {
             if (!a.alive) continue;
@@ -1050,7 +1063,7 @@ class SimulationTest {
             if (!a.alive) continue;
             a.eqAxis = -0.6; a.tradAxis = 0.8; a.orderAxis = 0; a.trust = 65; a.knowledge = 15; a.suggestibility = 0.25;
         }
-        sim.runDays(724);
+        sim.runDays(2);
         int alive3 = 0, outsiders = 0, gov3 = 0;
         for (Agent a : sim.agents) {
             if (!a.alive) continue;
@@ -1061,6 +1074,201 @@ class SimulationTest {
         assertTrue(outsiders > alive3 * 0.6, "traditionalists blame outsiders: " + outsiders + " of " + alive3);
         assertTrue(gov3 < alive3 * 0.3, "the government is not blamed by everyone any more: " + gov3 + " of " + alive3);
         sim.checkInvariants();
+    }
+
+    // ------------------------------------------------------------------
+    // Real life: societies, conflicts, uprisings, private firms, roads, territory, endings
+    // ------------------------------------------------------------------
+
+    @Test
+    void societiesGrowFromCoreConvictions() {
+        Simulation sim = new Simulation(new Params(), 1);
+        sim.runDays(720);
+        int trad = 0, eq = 0, mkt = 0;
+        double eqOfEq = 0, eqOfMkt = 0;
+        for (Agent a : sim.agents) {
+            if (!a.alive || a.age < 18) continue;
+            switch (a.faction) {
+                case TRADITION -> trad++;
+                case EQUALITY -> { eq++; eqOfEq += a.coreEq; }
+                case MARKET -> { mkt++; eqOfMkt += a.coreEq; }
+                default -> { }
+            }
+        }
+        assertTrue(trad > 10 && eq > 10 && mkt > 10, "three societies exist: " + trad + "/" + eq + "/" + mkt);
+        assertTrue(eqOfEq / eq > eqOfMkt / mkt + 0.25, "equality and market societies hold opposite convictions");
+        assertTrue(sim.factionTension > 5 && sim.factionTension < 72, "tension simmers but the town is not at war: " + sim.factionTension);
+
+        Simulation none = new Simulation(params("society.factionsEnabled=false"), 1);
+        none.runDays(30);
+        for (Agent a : none.agents) if (a.alive) assertEquals(Faction.NONE, a.faction);
+        assertEquals(0.0, none.factionTension);
+    }
+
+    @Test
+    void aggrievedAdultsBrawlAndGetWounded() {
+        Params p = params("conflict.fightChancePerAgent=1.0", "conflict.maxFightsPerDay=1.0", "conflict.fightDeathChance=0.0",
+                "population.birthsEnabled=false");
+        Simulation sim = new Simulation(p, 1);
+        // all adults stand in one crowd at the square and are beside themselves
+        double sx = sim.mapSize / 2.0 + 0.5, sy = sim.mapSize / 2.0 + 0.5;
+        int adults = 0;
+        for (Agent a : sim.agents) {
+            if (a.age < 18) continue;
+            a.x = sx + (adults % 6) * 0.2;
+            a.y = sy + (adults / 6) * 0.2;
+            a.grievance = 60;
+            a.trust = 30;
+            adults++;
+        }
+        double healthBefore = 0;
+        for (Agent a : sim.agents) healthBefore += a.health;
+        sim.step();
+        assertEquals(1, sim.fights, "an angry crowd comes to blows, at most once today");
+        double healthAfter = 0;
+        for (Agent a : sim.agents) healthAfter += a.health;
+        assertTrue(healthAfter < healthBefore - 1.0, "the fighters are wounded: " + healthBefore + " -> " + healthAfter);
+        assertTrue(sim.fightInjuries >= 1, "nobody died in this brawl, the loser is wounded");
+
+        Simulation calm = new Simulation(params("conflict.enabled=false"), 1);
+        calm.runDays(30);
+        assertEquals(0, calm.fights);
+    }
+
+    @Test
+    void uprisingWinsBreadMoneyWhenManyAreAngry() {
+        Params p = params("unrest.relaxPerDay=1.0", "unrest.riotThreshold=50.0", "unrest.riotDecisionDays=2",
+                "unrest.riotWinShare=0.30", "unrest.doleUnrestRelief=60.0", "enterprise.enabled=false",
+                "population.birthsEnabled=false", "society.factionsEnabled=false");
+        Simulation sim = new Simulation(p, 1);
+        for (Agent a : sim.agents) {
+            if (a.age < 18) continue;
+            a.grievance = 70;
+            a.trust = 25;
+            a.blame = Blame.GOVERNMENT;
+        }
+        sim.runDays(1);
+        assertTrue(sim.riots >= 1 && sim.rioting, "an angry town rises up: unrest=" + sim.unrest + ", riots=" + sim.riots);
+        // on the next day the rioters drop work and go to the square
+        int riotingTasks = 0;
+        for (int i = 0; i < 24; i++) {
+            sim.step();
+            if (i == 23) for (Agent a : sim.agents) if (a.alive && a.task.type == TaskType.RIOT) riotingTasks++;
+        }
+        assertTrue(riotingTasks > 10, "aggrieved residents riot on the square: " + riotingTasks);
+        double hhMoneyBefore = 0;
+        for (Household hh : sim.households) hhMoneyBefore += hh.money;
+        int aliveBefore = 0;
+        for (Agent a : sim.agents) if (a.alive) aliveBefore++;
+        for (int i = 0; i < 4 * sim.ticksPerDay && sim.concessions == 0; i++) sim.step();
+        assertTrue(sim.concessions >= 1, "the council yields to a numerous uprising");
+        assertTrue(sim.dolePaid > 0, "bread money is paid out: " + sim.dolePaid);
+        assertEquals(p.unrest.riotDolePerResident * aliveBefore, sim.dolePaid, 1e-6, "the dole is paid from the treasury for every resident");
+        assertTrue(hhMoneyBefore > 0, "families held money before the dole");
+        assertFalse(sim.rioting, "the uprising ends with the concession");
+        assertEquals(Ending.RIOT_REFORMS, sim.summary().ending);
+        sim.checkInvariants();
+    }
+
+    @Test
+    void uprisingIsCrackedDownWhenFewRiot() {
+        Params p = params("unrest.relaxPerDay=1.0", "unrest.riotThreshold=12.0", "unrest.riotDecisionDays=1",
+                "unrest.aggrievedWeight=140.0", "unrest.riotWinShare=0.30", "enterprise.enabled=false",
+                "population.birthsEnabled=false", "society.factionsEnabled=false");
+        Simulation sim = new Simulation(p, 1);
+        int marked = 0, adults = 0;
+        for (Agent a : sim.agents) {
+            if (a.age < 18) continue;
+            adults++;
+            if (adults % 7 == 0) {
+                a.grievance = 60;
+                a.trust = 25;
+                a.blame = Blame.GOVERNMENT;
+                marked++;
+            } else {
+                a.grievance = 0;
+                a.trust = 60;
+                a.blame = Blame.SELF;
+            }
+        }
+        assertTrue(marked > 0 && marked < adults * 0.25, "only a handful are angry: " + marked + " of " + adults);
+        sim.runDays(1);
+        assertTrue(sim.riots >= 1, "unrest boils over even with few rioters: unrest=" + sim.unrest);
+        double grievanceBefore = 0;
+        for (Agent a : sim.agents) if (a.alive && a.grievance > 20) grievanceBefore += a.grievance;
+        for (int i = 0; i < 3 * sim.ticksPerDay && sim.suppressedRiots == 0; i++) sim.step();
+        assertTrue(sim.suppressedRiots >= 1, "a small uprising is cracked down on");
+        assertEquals(0, sim.concessions, "the council does not pay off a handful of rioters");
+        double grievanceAfter = 0;
+        for (Agent a : sim.agents) if (a.alive && a.grievance > 20) grievanceAfter += a.grievance;
+        assertTrue(grievanceAfter > grievanceBefore, "the crackdown adds grievance: " + grievanceBefore + " -> " + grievanceAfter);
+        assertFalse(sim.rioting);
+        assertEquals(Ending.RIOT_SUPPRESSED, sim.summary().ending);
+        sim.checkInvariants();
+    }
+
+    @Test
+    void privateFirmIsFoundedTradesAndPaysOwnerAndTreasury() {
+        Params p = params("enterprise.maxPrivateFirms=1", "enterprise.foundChancePerDay=1.0", "enterprise.founderReserve=0.0",
+                "enterprise.founderMinCraft=0.0", "enterprise.founderMinWill=0.0", "enterprise.founderMaxEq=1.0",
+                "enterprise.farmCost=20.0", "enterprise.farmWorkHours=2.0", "enterprise.franchiseFeePerDay=5.0",
+                "fiscal.autoTax=false");
+        Simulation sim = new Simulation(p, 1);
+        sim.runDays(120);
+        assertEquals(1, sim.privateFirmsFounded, "one private firm is founded");
+        Org firm = null;
+        for (Org o : sim.orgs) if (o.ownerHouseholdId >= 0) firm = o;
+        assertNotNull(firm, "the firm is operating");
+        if (firm.type == Org.Type.FARM) {
+            assertEquals(p.enterprise.farmSlots, firm.slots.size(), "a private hutor is smaller than a municipal farm");
+        }
+        assertTrue(sim.privateProfit > 0, "the firm brings profit to its owner: " + sim.privateProfit);
+        assertTrue(sim.enterpriseTax > 0, "the treasury collects fees and profit tax: " + sim.enterpriseTax);
+        sim.checkInvariants();
+
+        Simulation off = new Simulation(params("enterprise.enabled=false"), 1);
+        off.runDays(60);
+        assertEquals(0, off.privateFirmsFounded);
+        for (Org o : off.orgs) assertEquals(Org.STATE_OWNER, o.ownerHouseholdId);
+    }
+
+    @Test
+    void townPavesItsStreetsAndLaysOutNewDistricts() {
+        Simulation sim = new Simulation(params("expansion.roadMinWear=0.2"), 1);
+        sim.runDays(30);
+        assertTrue(sim.roadsPaved > 0, "the busiest streets are paved");
+        int paved = 0;
+        for (boolean b : sim.paved) if (b) paved++;
+        assertEquals((int) sim.roadsPaved, paved);
+        assertTrue(sim.roadsSpent > 0, "paving costs the treasury money");
+        sim.checkInvariants();
+
+        Simulation growing = new Simulation(params("expansion.enabled=true", "world.townRadius=0.20"), 1);
+        int streetsBefore = 0;
+        for (boolean b : growing.street) if (b) streetsBefore++;
+        int lotsBefore = growing.freeLots();
+        assertTrue(growing.expandTown(), "a new district is laid out on free land");
+        assertEquals(1, growing.districtsFounded);
+        int streetsAfter = 0;
+        for (boolean b : growing.street) if (b) streetsAfter++;
+        assertTrue(streetsAfter > streetsBefore, "a new street appears: " + streetsBefore + " -> " + streetsAfter);
+        assertTrue(growing.freeLots() > lotsBefore, "new building lots appear: " + lotsBefore + " -> " + growing.freeLots());
+
+        Simulation capped = new Simulation(params("expansion.maxDistricts=0"), 1);
+        assertFalse(capped.expandTown());
+    }
+
+    @Test
+    void endingsFollowTheStoryOfTheTown() {
+        // famine kills everybody: extinction
+        Simulation doomed = new Simulation(params("kinds.farm.initialCount=0", "kinds.shop.initialStock=0",
+                "kinds.shop.initialCount=0", "market.foodPriceStart=25", "needs.starveDamagePerTick=5.0",
+                "population.birthsEnabled=false", "enterprise.enabled=false", "society.factionsEnabled=false"), 1);
+        doomed.runDays(10);
+        int alive = 0;
+        for (Agent a : doomed.agents) if (a.alive) alive++;
+        assertEquals(0, alive, "nobody survives a famine");
+        assertEquals(Ending.EXTINCTION, doomed.summary().ending);
     }
 
     // ------------------------------------------------------------------

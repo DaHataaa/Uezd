@@ -1,10 +1,17 @@
 # Уезд — pass 1: «Жизнь, хлеб и город»
 
-Играбельный срез политической симуляции общества. Здесь ещё нет фракций, указов и правительства-игрока — есть
+Играбельный срез политической симуляции общества. Здесь ещё нет указов и правительства-игрока — есть
 **живой городок из ~380 человек**, которые сами решают, спать, есть, идти на работу, стоять в очереди в лавке,
 гулять по площади и разговаривать, а сам городок по мере роста **достраивает лавки, школы и больницы и
 благоустраивает улицы фонарями и деревьями**. Всё, что происходит, — следствие простых правил; ни одного
 заскриптованного события.
+
+С «реальной жизнью» (второй большой слой правил) у городка появились **три общества по убеждениям** — Традиция,
+Равенство и Рынок — с накалом между ними, **уличные драки**, **недовольство и бунты** (с уступками или разгоном),
+**частные фирмы** (хутора и лавки), **мощёные дороги** и **новые посады**, а у каждого прогона — **концовка**:
+процветание, тихий застой, купцы у власти, раскол, междоусобица, бунт и уступки, кровавый бунт, запустение или
+вымирание. Городок может век жить на ровном киле — и может пошатнуться, подняться на бунт, скатиться в усобицу или
+вымереть; чем это кончится, решают правила, параметры и зерно.
 
 ![Уезд — день](screenshots/screenshot_day.png)
 
@@ -168,6 +175,81 @@
   «Глава управы / Последнее решение / Прошения» в карточке управы (вкладка «Место»), колонки `council*` в
   `summary.csv` и `councilPetitions` в дневной хронике. `town.councilEnabled=false` возвращает прежнюю формулу без
   людей и шума; `town.autoBuild=false` — только заказы игрока.
+- **Убеждения-якорь и общества (`society.*`):** у каждого жителя есть **стержень убеждений** (`coreEq/coreOrder/coreTrad`)
+  и **врождённые убеждения** (`inhEq/Order/Trad`, у основателей совпадают с начальными, у детей — середина родителей +
+  шум `childAxisNoise`). Пока ребёнок растёт, стержень = `(1 − upbringingShift)·врождённые + upbringingShift·текущие`
+  (семья, школа, друзья лишь наполовину сгибают врождённое); с 16 лет стержень застывает, и взрослый каждый день
+  подтягивается к нему на `axisAnchorPullPerDay=0.02` после всех разговоров дня. Поэтому разброс убеждений в городе не
+  съедается разговорами: в 120-летних прогонах рядом живут все три общества. Принадлежность к обществу (с 18 лет) —
+  наибольшее из трёх «родств» со стержнем: Традиция `0.75·trad + 0.25·order`, Равенство
+  `0.75·eq + 0.25·order`, Рынок `−0.75·eq − 0.25·order`; если максимум ниже `factionMinFit=0.045` — житель
+  «непримкнувший» (`Faction.NONE`). **Накал** между обществами (`factionTension`, 0…100) каждый день остывает на
+  `tensionDecayPerDay=2.5%` и растёт от поляризации двух самых больших обществ:
+  `tensionPolarization=1.5 × 4·p1·p2 × min(1, dist/0.5)` (dist — расстояние между средними стержнями обществ по трём
+  осям), плюс `tensionPerFight=1.5` за каждую драку между членами разных обществ. Накал ≥ `splitThreshold=45` —
+  **раскол** (`splitDays`): чужаки из разных обществ начинают драться на улице чаще в `splitHeatMult=2` раза; ≥
+  `civilWarThreshold=72` — **междоусобица** (`civilWar`, `civilWarDays`): члены обществ дерутся уже без личной обиды
+  (×`civilWarHeatMult=3`), но война выдыхается (`warExhaustionPerDay=1.6` к остыванию накала). `factionsEnabled=false`
+  выключает общества и накал.
+- **Драки и уличные конфликты (`conflict.*`):** каждые `checkEveryTicks=6` тиков житель с обидой ≥ `fightMinGrievance=25`
+  может затеять драку (шанс `fightChancePerAgent=0.0004` × `(0.3 + 0.7·обида/60)` × `(1 + 0.02·накал)`; в раскол —
+  ×2, в междоусобицу — ×3, причём тогда дерутся и члены обществ без личной обиды). Соперник — взрослый из другой
+  семьи в радиусе `fightRadius=2.5` клетки; в раскол/усобицу чужаки из другого общества весят в `rivalWeight=2.5`
+  раза больше, враги (`opinion < −10`) — вдвое, приятели — впятеро меньше. За день не больше `maxFightsPerDay=2` драк
+  (чтобы кризис не превращался в резню). Проигравший (воля + мастерство + случай) теряет `fightDamage=16` здоровья
+  (победитель — четверть), оба получают `fightGrievanceAdd=5` обиды, их мнения друг о друге падают на
+  `fightOpinionHit=45`, до `witnessMax=4` свидетелей получают `witnessGrievance=0.3`; с шансом
+  `fightDeathChance=1.2%` проигравший умирает (смерть `FIGHT`, счётчик `fightDeaths`). Драка между членами разных
+  обществ поднимает накал.
+- **Недовольство и бунты (`unrest.*`):** **смута** (`unrest`, 0…100) каждый день тянется к давлению
+  `pressure` на `relaxPerDay=20%`: доля обиженных (обида ≥ 30) × 45 + средняя обида × 0.55 + нехватка доверия
+  (50 − среднее доверие) × 0.5 + доля голодных (сытость < 35) × 40 + выселения за 30 дней на 100 жителей × 1.0 +
+  доля дней с пустыми полками за 30 дней × 4 + накал обществ × 0.10. При `unrest ≥ riotThreshold=55` начинается
+  **восстание** (`riots`, `rioting`): недовольные взрослые (обида ≥ `riotMinGrievance=25`, доверие ≤
+  `riotMaxTrust=45`, винят не себя) бросают работу и идут на площадь (`TaskType.RIOT`): грабят хлеб с полок
+  (`riotLootChancePerTick=0.012`, `riotLooted`), дерутся с лоялистами (`riotBrawlChancePerTick=0.002`, смерти и раны
+  бунтарей — `riotDeaths`, `riotInjuries`). Через `riotDecisionDays=3` дня управa решает: если бунтарей ≥
+  `riotWinShare=30%` взрослых — **уступки** (`concessions`): казна платит `riotDolePerResident=1.5` М каждому
+  жителю (поровну семьям, `dolePaid`), обида −12, доверие +4, смута −40; иначе — **разгон** (`suppressedRiots`):
+  бунтарям обида +8 и доверие −4, ранение с шансом 25% (здоровье −14…22, 3% раненых умирают), смута −30. Если смута
+  упала до `riotCalmThreshold=30` раньше — бунт гаснет сам. В дневной хронике — `unrest`, `rioting`; в сводке —
+  `riots`, `riotDays`, `concessions`, `suppressedRiots`, `riotDeaths`, `riotInjuries`, `riotLooted`, `dolePaid`.
+- **Частные фирмы (`enterprise.*`):** богатая семья с предприимчивым взрослым (18–60 лет, мастерство ≥
+  `founderMinCraft=20`, воля ≥ `founderMinWill=0.5`, равенство ≤ `founderMaxEq=0.15`; деньги ≥ цена стройки +
+  `founderReserve=60`, у семьи ещё нет фирмы и стройки) может основать своё дело — **хутор** (частная ферма:
+  `farmCost=90`, `farmWorkHours=24`, `farmSlots=14` мест) или **частную лавку** (как муниципальная: 110 М, 30 ч,
+  4 места); выбор — по тому, какой службе не хватает: нагрузка = жители / (`farmResidentsNorm=160` или
+  `shopResidentsNorm=150` × число объектов). Шанс основания `foundChancePerDay=1%` в день, одновременно не больше
+  `maxPrivateFirms=4` фирм (включая стройки). Семья сама платит за стройку в казну (как за дом). Оптовая цена
+  (`market.wholesalePrice=9.0`) ниже розничной (11): маржа 2 М с буханки оплачивает труд и приносит прибыль.
+  Каждый день (`settleOrgs`) фирма платит казне **пошлину** `franchiseFeePerDay=70` М из своей кассы, держит
+  оборотные `keepCash=60`; всё сверх — прибыль: `profitTaxRate=35%` в казну, остальное **владельцу**
+  (`privateProfit`); убыток сначала покрывает семья владельца, а чего не хватило — казна (`privateSubsidies`); если
+  род владельца вымер, фирма переходит городу. Частные лавки открываются с пустыми полками по общей цене и
+  закупаются в долг, как муниципальные. В сводке — `privateFirmsEnd`, `privateFirmsFounded`, `privateProfit`,
+  `privateSubsidies`, `enterpriseTax`; `enterprise.enabled=false` выключает частное предпринимательство.
+- **Дороги и расширение территории (`expansion.*`):** каждый вечер `roadsStep` мостит до `roadCellsPerOrder=8`
+  самых хоженых немощёных клеток улиц (износ ≥ `roadMinWear=2.0` плюс 0.35 за каждое здание вдоль клетки), пока
+  казна после оплаты `roadCostPerCell=5` М не опустится ниже `roadTreasuryReserve=200`; мощёная улица даёт
+  +`roadSpeedBonus=0.18` к скорости (поверх +0.12 за улицу). В сводке — `roadsPaved`, `roadsSpent`; на карте
+  мощёные улицы нарисованы плитами. **Территория:** когда свободные запланированные участки кончаются, `nextLot`
+  вызывает `expandTown`: от крайней немощёной улицы наружу от центра прокладывается прямая **новая улица** длиной
+  `districtStreetLength=7` клеток (только по свободной земле, не по воде, не поверх зданий), а свободные клетки
+  вдоль неё становятся новыми участками (`planLots` пополняется). Всего до `maxDistricts=12` новых посадов
+  (`districtsFounded`); радиус, в котором ставится благоустройство, растёт на 5 клеток за посад. `expansion.enabled=false`
+  останавливает рост территории.
+- **Концовки (`endings.*`, `Ending`):** в конце прогона история классифицируется по хронике (приоритет сверху вниз):
+  **вымирание** (`extinction`, население 0); **запустение** (`depopulation`, население ниже максимума более чем на
+  `depopulationShare=45%` или ниже 80); **междоусобица** (`civil_war`, кровопролитие было за последние
+  `civilWarMemoryDays=720` дней); **бунт и уступки** (`reforms`) / **кровавый бунт** (`suppressed`) — если
+  последнее восстание за 720 дней кончилось уступками или разгоном; **раскол** (`split`, накал ≥ порога раскола за
+  последние 360 дней); **купцы у власти** (`oligarchy`, работает ≥ `oligarchyMinFirms=3` частных фирм и джини ≥
+  `oligarchyGini=0.78`); **процветание** (`prosperity`, рост населения за год ≥ 0.5%, доверие ≥ 55, обида ≤ 10);
+  иначе — **тихий застой** (`stagnation`). Концовка — `RunSummary.ending`, в `summary.csv` — колонка `ending`
+  (идентификатор), в отчётах `generations` и `century` — и по-русски.
+- **Стенд «век» (`:experiments:century`):** длинные прогоны на 100+ лет: `--years 120 --seeds 1..4 --every 30`,
+  отчёт с хроникой по годам (люди, сытость, доверие, обида, джини, накал, смута, доли обществ, бунты, уступки,
+  дворы, казна, фирмы, лавки/хутора, дороги, выселения), итог и концовка каждого сида, плюс CSV.
 - **Настоящий быт:** сон по ночам, еда из общего запаса семьи, поход в лавку с **живым кассиром и очередью**
   (кассир — агент со сменой, навыком и скоростью обслуживания; очередь — список ожидающих с терпением).
 - **Экономика:** 3 муниципальные фермы (120 мест) и 2 лавки (по 4 кассира в две смены). Урожай зависит от
@@ -316,11 +398,14 @@
   (один клик — краткая, двойной — полный лист), **крыло графика справа от сводки** (для любого показателя сводки,
   рейки и карточек), **лист «ЛЕГЕНДА»** снизу справа (цвета жителей + 14 иконок карты), **дэк «Управа»** снизу слева
   (заказы на строительство), **вертикальная рейка скорости** справа (8 пресетов, включая «1 год в секунду»), зум (по
-  умолчанию 1.2×), панорама, выбор жителя или **здания / фонаря / дерева** кликом.
+  умолчанию 1.2×), панорама, выбор жителя или **здания / фонаря / дерева** кликом. Из «реальной жизни» вьюер уже
+  показывает **мощёные улицы** (плиты вместо грунта) и **бунтующих** жителей (тёмно-малиновый цвет, когда они идут
+  на площадь); смута, накал и общества пока живут в ядре, сводках, дневной хронике и отчётах стендов.
 - **Дневник жителя:** один обычный день выбранных жителей текстом.
 - **Стенд экспериментов:** headless-прогоны, детерминированные сиды, sweeps параметров, CSV-сводки; отдельный стенд
   смены поколений (`:experiments:generations`: 20 лет, отчёт и CSV по поколениям — кто родился, жив, черты, оси,
-  навыки, доверие, обида, вина, дети; `runs/generations.txt`, `runs/generations.csv`).
+  навыки, доверие, обида, вина, дети; `runs/generations.txt`, `runs/generations.csv`) и стенд «век»
+  (`:experiments:century`: 100+ лет, хроника по годам, бунты, фирмы, дороги, концовки; `runs/century/`).
 
 ## Как запустить
 
@@ -362,6 +447,19 @@ gradlew.bat :experiments:diary -Pargs="--seed 1 --day 90 --out runs/diary.txt"
 
 :: смена поколений: 20 лет, 3 сида, отчёт по поколениям + CSV
 gradlew.bat :experiments:generations -Pargs="--years 20 --seeds 1..3 --every 4 --out runs/generations.txt --csv runs/generations.csv"
+
+:: «век»: 120 лет, 4 сида — хроника, бунты, фирмы, дороги, концовки
+gradlew.bat :experiments:century -Pargs="--years 120 --seeds 1..4 --every 30 --out runs/century/default_120y.txt --csv runs/century/default_120y.csv"
+
+:: «век» в расколе и междоусобице (30 лет): war и split
+gradlew.bat :experiments:century -Pargs="--years 30 --seeds 1 --every 10 --set society.tensionPolarization=4.0 --set society.splitThreshold=35 --set society.civilWarThreshold=50 --set society.tensionPerFight=3.0 --out runs/century/war.txt --csv runs/century/war.csv"
+gradlew.bat :experiments:century -Pargs="--years 30 --seeds 1 --every 10 --set society.tensionPolarization=3.0 --set society.splitThreshold=30 --set society.civilWarThreshold=90 --out runs/century/split.txt --csv runs/century/split.csv"
+
+:: «век» в кризисах: хлеб 13, налог 40%, плата за жильё 6, без частных фирм
+gradlew.bat :experiments:century -Pargs="--years 20 --seeds 1 --every 10 --set market.foodPriceStart=13 --out runs/century/bread13.txt --csv runs/century/bread13.csv"
+gradlew.bat :experiments:century -Pargs="--years 20 --seeds 1 --every 10 --set fiscal.taxRate=0.4 --out runs/century/tax40.txt --csv runs/century/tax40.csv"
+gradlew.bat :experiments:century -Pargs="--years 15 --seeds 1 --every 10 --set fiscal.housingTaxPerDay=6 --out runs/century/rent6.txt --csv runs/century/rent6.csv"
+gradlew.bat :experiments:century -Pargs="--years 30 --seeds 1 --every 10 --set enterprise.enabled=false --out runs/century/nofirms.txt --csv runs/century/nofirms.csv"
 
 :: тесты
 gradlew.bat :core:test
@@ -620,14 +718,20 @@ leaveEarlyMinFactor) × (воля + тревожность) / 2)` (по умол
 | `needs.*` | скорость убывания сытости/сил, восстановление сна, размер порции, порог голода, урон от голода, доля еды детям |
 | `utility.*` | веса полезности: `wEat`, `wEatHungerBonus`, `wSleep`, `nightSleepBonus`, `wWork`, `workShiftBonus`, `desiredMoney`, `targetFoodStock`, `wFoodStock`, `wPriceAversion`, `wDistance`, `wQueue`, `findJobBonus`, `sleepMinEnergy`, `jobSwitchBonus`, `jobSwitchWageMargin`, `jobSwitchWagePull`, `schoolDesire=48`, `registerDesire=110`, `healDesire=85`; прогулки: `strollDesire=4.2`, `strollPull=5.0` (общительность тянет гулять с этим весом, зелень у дома — вдвое слабее), `strollMinSatiety=35`, `strollMinEnergy=55`, `strollChildFactor=0.6`; ритмы дня: `chronotypeShiftTicks=7`, `leaveEarlyMinFactor=0.25`, `leaveEarlyMaxFactor=1.8` |
 | `kinds.*` | **по строке на объект или учреждение**: `house` (`cost=160`, `workHours=48`, `maxSites=4`), `farm` (`initialCount=3`, `wagePerHour=2.8`, `slots=120`, `7–17`, `skillBase/Slope=0.4/0.6`, `yieldPerWorkerHour=0.62`, `spoilagePerDay=0.05`), `shop` (`initialCount=2`, `cost=110`, `workHours=30`, `wagePerHour=3.15`, `slots=4`, `7–21`, `shiftHours=8`, `skillBase/Slope=0.5/0.9`, `serviceMinutes=1.5`), `school` (`initialCount=1`, `cost=180`, `workHours=52`, `wagePerHour=3.2`, `slots=2`, `8–14`), `hall` (`initialCount=1`, `wagePerHour=3.0`, `slots=2`, `8–20`), `hospital` (`initialCount=1`, `cost=210`, `workHours=60`, `wagePerHour=3.6`, `slots=2`, `8–15`, `fee=8`, `serviceTicks=4`, `restore=30`), `builders` (`wagePerHour=3.3`, `slots=4`, `7–16`, `skillBase/Slope=0.55/0.65`), `lamp` (`cost=14`, `workHours=4`), `tree` (`cost=7`, `workHours=2`) |
-| `market.*` | цена (`foodPriceStart=11`, `foodPriceMin/Max=4/25`, `wholesalePrice=11.5`), `restockHigh=125`, рыночное ценообразование (`priceAdjustIntervalTicks=0`, `priceTargetDaysOfStock=0.44`, `priceAdjustRate=0.15`), очередь (`queuePatienceTicks=16`, `queuePatienceSpread=0.8`: терпение = `ticks·(1 − spread/2 + spread·воля)`), `skillGainPerHour=0.01`, `vacancyWageGrowth=0.05`, `vacancyWageCapMultiplier=2` |
-| `fiscal.*` | `taxRate=0.27`, `treasuryInitial=500`, `treasuryReserve=700` (казна не опускается ниже при оплате общественных работ), `childAllowancePerDay=14.6`, `housingTaxPerDay=2`, `evictionArrears=2.5`, `homelessDeposit=20` |
+| `market.*` | цена (`foodPriceStart=11`, `foodPriceMin/Max=4/25`, `wholesalePrice=9.0` — оптовая цена ниже розничной, поэтому маржа оплачивает труд лавок и даёт прибыль частникам), `restockHigh=125`, рыночное ценообразование (`priceAdjustIntervalTicks=0`, `priceTargetDaysOfStock=0.44`, `priceAdjustRate=0.15`), очередь (`queuePatienceTicks=16`, `queuePatienceSpread=0.8`: терпение = `ticks·(1 − spread/2 + spread·воля)`), `skillGainPerHour=0.01`, `vacancyWageGrowth=0.05`, `vacancyWageCapMultiplier=2` |
+| `fiscal.*` | `taxRate=0.27` (стартовая ставка), **налоговая политика:** `autoTax=false` (управa сама поднимает/срезает ставку, стремясь к `taxTreasuryTarget=1200`: на `taxAdjustPerDay=0.0002` в день, в пределах `taxMin=0.05`…`taxMax=0.36`; `true` — автоматический баланс бюджета, `false` — ставка неизменна), `treasuryInitial=500`, `treasuryReserve=700` (казна не опускается ниже при оплате общественных работ), `childAllowancePerDay=14.6`, `housingTaxPerDay=2`, `evictionArrears=2.5`, `homelessDeposit=20` |
 | `social.*` | частота разговоров, заражение обидой/доверием/осями (`talkAxisRate=0.03`, `talkTrustRate=0.03`, `talkGrievanceRate=0.05`), распад обиды, штрафы за уход из очереди/пустые полки, **вина:** `blameGovBase=0.19`, `blameRichBase=0.26`, `blameOutsidersBase=0.22`, `blameSelfBase=0.13` (базы четырёх адресатов) и наклоны `blameGovLowTrust=0.30`, `blameGovKnowledge=0.10`, `blameGovIndependence=0.10`, `blameRichEquality=0.65`, `blameOutsidersTradition=0.60`, `blameSelfSuggestibility=0.30`, `blameSelfTrust=0.22`, `priceShockGrievance`, `priceExpectationAdapt`, `envyGrievance`, `envyRatio`, `overworkGrievancePerTick`, `overworkEnergyThreshold`, `trustBaselinePull`, `evictionGrievance`, `homelessGrievancePerTick` |
 | `population.*` | `initialHouseholds=150`, `initialMoney=150`, `initialMoneySd=40`, `initialFood=5`, возрасты (`schoolAgeMin=6` — начало школы, `workAge=16` — конец школы и начало работы, `adultAge=18` — совершеннолетие и начало фертильности, `fertileAgeMax=42`, `elderAge=62`), `registrationFee=2`, `registrationTicks=2`, `schoolLearnPerTick=0.0045`, `teacherBeliefInfluence=0.00005`, `parentInfluenceFactor=1.8`, смертность, рождения, **пары:** `pairingEnabled=true` (выросшие дети создают свои семьи; `false` — только отделение в родительский дом), `pairChancePerDay=0.02` (шанс одинокой женщины встретить пару за день) |
 | `health.*` | `enabled`, `fallIllPerDay=0.00045`, `badWeatherFactor=2.0`, `hungryFactor=1.8`, `childFactor=1.4`, `elderFactor=1.6`, `infectionPerTalk=0.012`, `sickDurationDays=7`, `sickHealthDrainPerTick=0.03`, `sickGrievancePerTick=0.02`, `immunityDays=90`, `sickRestBonus=46`, `sickWorkPenalty=60` |
 | `world.*` | `mapSize=64`, план городка: `blockSize=7`, `squareRadius=2`, `streetMeander=0.9`, `townRadius=0.42`, `lotNoise=3.2` |
 | `construction.*` | `enabled`, `initialSites=2`, `leaveAge=19`, `leaveReserve=40`, `leaveShare=0.35` (цена и трудоёмкость дома — в `kinds.house`) |
 | `town.*` | `civicEnabled`, `improvementEnabled`, `autoBuild=true` (город сам заказывает работы; `false` — только заказы управы); **управа-совет:** `councilEnabled=true` (имитация решения писарей; `false` — прежняя формула «самая перегруженная служба»), `gavelNoise=0.25` (темперамент выбора), `petitionWeight=6.0`, `petitionGrievance=25.0`, `petitionMemory=0.85` (прошения жителей), `blameUrgency=0.8`, `distrustUrgency=0.4` (давление общества на фонари и деревья), `beliefLean=0.6` (убеждения главы); нормативы (один объект на столько жителей/учеников/домов): `residentsPerShop=150`, `pupilsPerSchool=60`, `residentsPerHospital=250`, `housesPerLamp=18`, `housesPerTree=8`; `maxSites=2` (общественных строек одновременно); посадка: `lampSpacing=4`, `treeSpacing=2.5`, `treeMatureDays=180`, `treeMatureGrowth=0.4`; уют дома: `lampRadius=5`, `treeRadius=4`, `lampShareOfComfort=0.55`, `comfortGrievanceReliefPerDay=0.40`, `comfortTrustPerDay=0.075` (фонарь даёт 0.22 и 0.041 в день, взрослое дерево — 0.18 и 0.034; см. методы `lampGrievanceReliefPerDay()`, `lampTrustPerDay()` и др.) |
+| `society.*` | `factionsEnabled=true`, `axisAnchorPullPerDay=0.02` (тяга взрослого к стержню убеждений), `upbringingShift=0.5` (насколько воспитание сгибает врождённые убеждения), `factionMinFit=0.045`, `factionOrderShare=0.25`, `tensionDecayPerDay=0.025`, `tensionPerFight=1.5`, `tensionPolarization=1.5`, `splitThreshold=45`, `civilWarThreshold=72`, `splitHeatMult=2`, `civilWarHeatMult=3`, `warExhaustionPerDay=1.6` |
+| `conflict.*` | `enabled=true`, `checkEveryTicks=6`, `fightChancePerAgent=0.0004`, `fightMinGrievance=25`, `maxFightsPerDay=2`, `fightRadius=2.5`, `fightDamage=16`, `fightDeathChance=0.012`, `fightGrievanceAdd=5`, `fightOpinionHit=45`, `rivalWeight=2.5`, `witnessGrievance=0.3`, `witnessMax=4` |
+| `unrest.*` | `enabled=true`, `relaxPerDay=0.2`, `aggrievedLevel=30`, `aggrievedWeight=45`, `grievanceWeight=0.55`, `distrustReference=50`, `distrustWeight=0.5`, `hungerLevel=35`, `hungerWeight=40`, `evictionWeight=1`, `stockoutWeight=4`, `factionTensionWeight=0.10`, `riotThreshold=55`, `riotCalmThreshold=30`, `riotMinGrievance=25`, `riotMaxTrust=45`, `riotWinShare=0.30`, `riotDecisionDays=3`, `riotDesire=45`, `riotGrievancePull=0.9`, `riotDolePerResident=1.5`, `doleGrievanceRelief=12`, `doleUnrestRelief=40`, `doleTrustGain=4`, `suppressGrievance=8`, `suppressTrustLoss=4`, `suppressUnrestDrop=30`, `riotInjuryChance=0.25`, `riotDeathChance=0.03`, `riotLootChancePerTick=0.012`, `riotBrawlChancePerTick=0.002` |
+| `enterprise.*` | `enabled=true`, `allowPrivateFarm=true`, `allowPrivateShop=true`, `maxPrivateFirms=4`, `foundChancePerDay=0.01`, `founderReserve=60`, `founderMinCraft=20`, `founderMinWill=0.5`, `founderMaxEq=0.15`, `founderMaxAge=60`, `farmCost=90`, `farmWorkHours=24`, `farmSlots=14`, `farmWagePerHour=0` (= `kinds.farm.wagePerHour`), `farmResidentsNorm=160`, `shopResidentsNorm=150`, `keepCash=60`, `franchiseFeePerDay=70`, `profitTaxRate=0.35` |
+| `expansion.*` | `enabled=true`, `lowLotThreshold=6`, `districtStreetLength=7`, `maxDistricts=12`, `roadsEnabled=true`, `roadCostPerCell=5`, `roadCellsPerOrder=8`, `roadSpeedBonus=0.18`, `roadTreasuryReserve=200`, `roadMinWear=2.0` |
+| `endings.*` | `depopulationShare=0.45`, `depopulationFloor=80`, `civilWarMemoryDays=720`, `splitMemoryDays=360`, `riotMemoryDays=720`, `oligarchyMinFirms=3`, `oligarchyGini=0.78`, `prosperityGrowth=0.005`, `prosperityTrust=55`, `prosperityMaxGrievance=10` |
 | `nature.*` | `enabled`, `weatherPersistence=0.55`, `seasonAmplitude=0.15`, `seasonPeakDay=240`, `harvestShockSd=0.05`; вероятности сезонов `spring[]`…`winter[]` и эффекты `yieldEffect[]`, `walkFactor[]`, `spoilageFactor[]`, `grievancePerDay[]` (индексы: ясно, облачно, дождь, гроза, засуха, снег, мороз). Массивы задаются через JSON-файл (`--params`) |
 
 Сохранить все параметры с текущими значениями:
@@ -654,7 +758,14 @@ gradlew.bat :experiments:run --args="--dumpParams runs/params-default.json"
 `hires`; `moneyTotal`, `foodTotal`; `craftEnd`, `knowledgeEnd`, `ageMean`, `friendsMean`; **управа-совет:**
 `councilDecisions` (сколько общественных работ заказал совет), `councilNoClerkDays` (дни без писарей),
 `councilMoneyBlockedDays` (дни, когда казна не пустила к расходам), `councilPetitionsEnd` (прошения к концу), а в
-дневной хронике — `councilPetitions`. Дневная динамика — в
+дневной хронике — `councilPetitions`. **Реальная жизнь:** `ending` (концовка), `unrestEnd`, `factionTensionEnd`,
+`factionTradEnd/factionEqEnd/factionMarketEnd/factionNoneEnd` (взрослые по обществам), `riots`, `riotDays`,
+`concessions`, `suppressedRiots`, `civilWarDays`, `splitDays`, `fights`, `fightDeaths`, `riotDeaths`, `riotInjuries`,
+`riotLooted`, `dolePaid`, `peakPop`; **частные фирмы:** `privateFirmsEnd`, `privateFirmsFounded`, `privateProfit`,
+`privateSubsidies`, `enterpriseTax`; **дороги и территория:** `roadsPaved`, `roadsSpent`, `districtsFounded`;
+`taxRateEnd` (фактическая ставка налога). В дневной хронике добавлены колонки `unrest`, `rioting`, `factionTension`,
+`civilWar`, `factionTrad`, `factionEq`, `factionMarket`, `factionNone`, `fights`, `privateFirms`, `pavedCells`,
+`districts`. Дневная динамика — в
 `daily_<run>.csv` при флаге `--daily` (включая `season`, `weather`, `citizens`, `schoolKids`, `registrations`,
 `sick`, `illnessCases`, `illnessDeaths`, `healedCases`, `treatmentFees`, `houses`, `constructionSites`, `housesBuilt`,
 `shops`, `schools`, `hospitals`, `lamps`, `trees`, `litShare`, `greenShare`, `civicSites`, `civicBuilt`,
@@ -663,56 +774,94 @@ gradlew.bat :experiments:run --args="--dumpParams runs/params-default.json"
 
 ## Что показали прогоны (720 дней = 2 года; смена поколений — 20 лет)
 
-**База (8 сидов, 720 дней):** население **390.3** (383…403), работают 271.4, сытость 76.7, настроение 89.8, доверие
-54.9, обида 2.8, джини 0.71, казна **≈ +1.24 тыс. М** за 2 года (от −2.43 до +3.32 тыс.), голодных смертей 2.6,
-выселений 8.1 (в двух сидах до 24–28 — повторные выселения бедных молодых пар, см. ниже), бездомных 2.6; **граждан
-254.9, школьников 74.9, зарегистрировано 9.1** за 2 года, знания 35.8, суровых дней 17%; **за 2 года 187.9 случая
-болезни, вылечено 182.0 (сборы 1457)**; **жилых домов построено 2.6: 2 стартовых сруба + 0.6 новых дома** (строек в
-конце 0), при этом **пар образовано 18.8** — большинство пар вселилось в пустующие дома, а не строило новый.
-**Городское развитие:** 3-я лавка, 2-я школа и 2-я больница (3 общественных здания за 2 года), **9 фонарей и 19.6
-деревьев** (по нормативу не больше 18 и 8 домов на объект); освещено 62% домов, озелено 60%; прогулок ≈121.5 тыс. за
-2 года; пустых полок почти нет (0.4 за прогон). **Управа** сама приняла **31.6 решения** за 2 года (ровно столько
-общественных объектов и начато), один день казна не пустила её к расходам, дней без писарей не было; в спокойной
-базе прошений не подавали (город сыт, обида 2.8), а в кризисных свипах ниже прошения и общественное давление
-включаются. Вина делится: в спокойном городке власть винят ~57% жителей, себя ~42%; у детей, прошедших школу (знания
-84 против 33 у основателей), доля винящих власть выше (~75%), а у внуков снова падает (~42–61%) — знания усиливают
-вклад власти, но растут и внушаемость с доверием.
+**База (8 сидов, 720 дней):** население **389.0** (380…400), работают 270.1, сытость 77.0, настроение 89.8, доверие
+54.8, обида 3.0, джини **0.91** (частники быстро богатеют), казна **≈ −54.6 тыс. М** за 2 года (от −91.7 до −23.6
+тыс.: казна по-прежнему платит пособия и содержит общественный сектор, а часть прибыли, которую раньше получала
+она, теперь забирают частные фирмы), голодных смертей 2.4, выселений 9.1 (в одном сиде до 29), бездомных 3.8;
+**граждан 254.0, школьников 75.4, зарегистрировано 9.0** за 2 года, знания 36.4, суровых дней 15%; **за 2 года
+189.8 случая болезни, вылечено 182.1 (сборы 1457)**; **жилых домов построено 2.25: 2 стартовых сруба + 0.25 новых**
+(строек в конце 0), при этом **пар образовано 19.1** — большинство пар вселилось в пустующие дома, а не строило
+новый (в одном сиде, где молодые семьи бедны, — 15–29 повторных выселений, см. ниже). **Городское развитие:**
+2.9 общественных здания за 2 года (3-я лавка, 2-я школа, 2-я больница), всего лавок в конце 4.9 (муниципальные и
+частные), **9 фонарей и 19 деревьев**; освещено 61% домов, озелено 58%; прогулок ≈126 тыс. за 2 года; пустых
+полок почти нет (0.4). **Частные фирмы:** за 2 года основывается 3.75 фирмы (столько же и работает в конце),
+владельцы получают 61.4 тыс. М прибыли, казна собирает с них 135.3 тыс. (пошлины и налог на прибыль).
+**Дороги:** мостится 23 клетки (2…39 — смотря когда у казны есть деньги). **Драки:** 37 за 2 года (погиб 1),
+**бунтов 0** (смута 7, накал обществ 29 — до порога 45 не дотягивает). **Концовки:** 7 сидов — «Купцы у власти»,
+1 (сид 2) — «Процветание». **Управа** приняла **30.9 решения** за 2 года, но из-за частников казна часто пуста: в
+среднем 56.9 дня без денег (в двух сидах — 223–226 дней), дней без писарей не было; прошений к концу 3.3 (в
+спокойной базе их почти не подают, в кризисных свипах ниже прошения и общественное давление включаются). Вина
+делится: в спокойном городке власть винят ~57% жителей, себя ~42%; у детей, прошедших школу (знания 84 против 33
+у основателей), доля винящих власть выше (~75%), а у внуков снова падает (~42–61%).
 
 | Sweep | Эффект |
 |---|---|
-| `market.foodPriceStart = 8 / 11 / 13 / 14` | 8 — дешёвый хлеб: 398.5 жителей и обида 0.2, но лавки не зарабатывают, и казна уходит в −1.05 млн М: общественных работ нет вовсе (2 лавки, 1 школа, 1 больница, 0 фонарей и деревьев); 11 — норма (393.0 на этих 4 сидах); **13: кризис** — 329.8 жителей, обида 45.7, доверие 19.9, 51.5 голодной смерти, 308.8 выселения; **14: тяжёлый кризис** — 228.0, обида 64.5, доверие 16.2, 148.0 голодной смерти |
-| `kinds.farm.wagePerHour = 1.5 / 2 / 2.8 / 4` | 1.5 — обнищание (городок вымирает: 0 жителей к концу, 372.7 голодной смерти, 1734 пустых полки); 2 — 271.3 жителей, обида 49.4, доверие 24.4, 107.3 голодных смертей; 2.8 — 393.3 (норма); 4 — 393.3, но кассиры бегут на ферму: 1873 ухода из очереди, а казна из-за огромных зарплат уходит в −1.23 млн М и город ничего не строит (2 лавки, 1 школа, 1 больница, без фонарей и деревьев) |
-| `fiscal.taxRate = 0 / 0.15 / 0.27 / 0.4` | 0–15%: население стабильно (405.7 / 403.0), джини 0.23 → 0.45 → 0.72, но казна без налогов уходит в −1.04 млн / −313 тыс. (пособия без доходов): при 0% общественных работ нет вовсе, при 15% совет успевает заказать лишь единичные фонари и деревья (1 и 1.7, 2.7 решения), общественных зданий нет; **27% — норма** (393.3); **40%: кризис** — 340.0 жителей, обида 47.3, доверие 19.1, 41.3 голодной смерти, 191.3 выселения |
-| `fiscal.housingTaxPerDay = 0 / 2 / 4 / 6` | 0 — казна в минусе (−35.5 тыс.), выселений нет; 2 — норма (казна ≈ −0.2 тыс. на этих 3 сидах, 12 выселений); **4 — обида 17.6, доверие 50.8, 1485 выселений, 16 бездомных**, казна +13.5 тыс.; **6 — 377 жителей, обида 44.1, доверие 21.8, 5101 выселение и 34.3 бездомных** |
-| `nature.harvestShockSd = 0 / 0.05 / 0.15` | при 0.15 — 259.0 жителей, сытость 51.3, настроение 59.9, 2077 пустых полок и 130.7 голодной смерти за 2 года: неурожаи бьют по запасам и тормозят развитие (3 лавки, 1.7 школы, 1.7 больницы, 9 фонарей, 19.3 дерева) |
-| `цена 13 × talkGrievanceRate = 0 / 0.05 / 0.25` | обида 18.8 → 43.8 → **72.6**, доверие 51.3 → 20.4 → **5.8** — разговоры разносят недовольство (при обычной цене 11: обида 2.6 → 3.1 → 22.9, доверие 54.9 → 54.8 → 27.0) |
-| `town.civicEnabled × town.improvementEnabled` | оба выкл. — 393.3 жителей, обида 3.5, доверие 53.8, казна −9.7 тыс., 2 лавки / 1 школа / 1 больница; только благоустройство — обида 2.9, доверие 54.8 (фонари и деревья успокаивают, совет заказал 28.3 работы), но без новых лавок казна −9.1 тыс.; только гражданское — 3-я лавка, 2-я школа, 2-я больница и казна +2.6 тыс. (совет заказал 3 здания и остановился), обида 3.3 и доверие 54.0; оба вкл. (база) — обида 3.1, доверие 54.8 |
+| `market.foodPriceStart = 8 / 11 / 13 / 14` | 8 — дешёвый хлеб: 400.5 жителей, обида 0.4, джини 0.29, но лавки не зарабатывают, казна уходит в −979 тыс. М: муниципальных работ нет вовсе, есть лишь 3 частные лавки (всего 5), 1 школа, 1 больница, 0 фонарей и деревьев, 131 пустая полка; концовка «Тихий застой»; 11 — норма (386.25 на этих 4 сидах); **13: кризис** — 282.3 жителей, обида 28.6, доверие 39.6, 62 голодной смерти, 228.8 выселения, **14.5 бунта**, концовка «Междоусобица»; **14: тяжёлый кризис** — 175.3, обида 38.8, 153.3 голодной смерти, **43.5 бунта**, концовки «Запустение» и «Междоусобица» |
+| `kinds.farm.wagePerHour = 1.5 / 2 / 2.8 / 4` | 1.5 — обнищание: городок вымирает (0 жителей, 332 голодной смерти, 780 пустых полок, 17 бунтов), концовка «Вымирание»; 2 — 236.3 жителей, обида 36.1, доверие 41.8, 71.3 голодных смертей, 32 бунта, концовка «Междоусобица» (накал обществ); 2.8 — 386.0 (норма, казна −59 тыс.); 4 — 398.0, но кассиры бегут на ферму: 2249 уходов из очереди, казна из-за огромных зарплат уходит в −1.25 млн М и город ничего не строит (2.7 лавки, 1 школа, 1 больница, без фонарей и деревьев) |
+| `fiscal.taxRate = 0 / 0.15 / 0.27 / 0.4` | 0–15%: население стабильно (399.3 / 405.3), джини 0.32 → 0.59 → 0.92, но казна без налогов уходит в −1.10 млн / −363 тыс. (пособия без доходов; 583 / 2 пустые полки): при 0% общественных работ нет вовсе, при 15% совет заказывает лишь единичные фонари и деревья (1 и 1.7, 2.7 решения), общественных зданий нет; **27% — норма** (386.0); **40%: кризис** — 306.7 жителей, обида 30.9, доверие 38.8, 46 голодных смертей, 195 выселений, 19 бунтов, концовка «Междоусобица» |
+| `fiscal.housingTaxPerDay = 0 / 2 / 4 / 6` | 0 — казна в минусе (−123.7 тыс., частники), выселений нет, обида 2.0; 2 — норма (казна −59 тыс., 3 выселения, 2.3 голодной смерти); **4 — обида 17.9, доверие 50.8, 1408 выселений, 14.3 бездомных, 871 драка**; **6 — 269.7 жителей, обида 22.0, доверие 48.6, 2738 выселений, 18 бездомных, 84 бунта и 1101 драка** (концовка «Междоусобица», а в первые месяцы — десятки разгонов и уступок) |
+| `nature.harvestShockSd = 0 / 0.05 / 0.15` | при 0.15 — 256.3 жителей, сытость 51.5, настроение 60.0, 2326 пустых полок, 126.7 голодной смерти за 2 года, 5.7 бунта; неурожаи бьют по запасам и тормозят развитие (4.7 лавки, 1.7 школы, 1.7 больницы, 6 фонарей, 12.7 дерева, совет заказал 20.7 работы); концовки: 2 сида — «Купцы у власти», 1 — «Вымирание» |
+| `цена 13 × talkGrievanceRate = 0 / 0.05 / 0.25` | обида 15.8 → 29.0 → **42.2**, доверие 51.7 → 39.1 → **61** (при 0.25 выжили самые доверчивые), население 304 → 281 → 290, бунты 0 → 15 → 61.7, концовка «Междоусобица»; при обычной цене 11: обида 2.6 → 2.7 → 22.9, доверие 55.1 → 55.0 → 32.4, бунты 0 → 0 → 0.7 |
+| `town.civicEnabled × town.improvementEnabled` | оба выкл. — 387.0 жителей, обида 4.6, доверие 53.9, казна −57.1 тыс., 1 школа / 1 больница, 0 фонарей и деревьев; только благоустройство — 395.7 жителей, обида 2.8, доверие 54.9 (фонари и деревья успокаивают, совет заказал 28 работ), но без новых школ и больниц; только гражданское — 3-я лавка, 2-я школа и 2-я больница (5 лавок всего), казна −91.8 тыс., обида 4.5, доверие 53.5 (заказано 3 здания); оба вкл. (база) — 386.0, обида 2.7, доверие 55.0, казна −59.3 тыс. |
 | `управа (совет)` | `town.councilEnabled=true` — управа решает сама: писаря на ставке (глава — самый влиятельный из них), дефицит служб, прошения обиженных на власть жителей (`petitionGrievance=25`, `petitionWeight=6`, копятся `petitionMemory=0.85` дня), общественное давление (`blameUrgency=0.8` за вину властям, `distrustUrgency=0.4` за нехватку доверия — ускоряют фонари и деревья), убеждения главы (`beliefLean=0.6`) и темперамент выбора (`gavelNoise=0.25`); `councilEnabled=false` — прежняя формула «самая перегруженная служба», `autoBuild=false` — только заказы игрока |
 | `школа` | `kinds.school.initialCount=0` выключает школу: дети не растут в знаниях, а 18-летние без управы остаются неучтёнными |
 | `болезни и больница` | `health.enabled=false` выключает эпидемии; `health.fallIllPerDay` и `infectionPerTalk` управляют частотой вспышек; `kinds.hospital.initialCount=0` — лекарей нет, и болезнь идёт свои 7 дней (в базе с больницей лечится ~97% заболевших, сборы 1457) |
-| `стройка и пары` | `construction.enabled=false` — стартовые срубы не закладываются; `kinds.house.cost`, `construction.leaveReserve`, `construction.leaveAge` управляют частотой домов для выросших детей (`population.pairingEnabled=false` выключает пары и собственные семьи: в базе 2 года без пар было 4.4 построенных дома, с парами — 2.6 дома и 18.8 пар, большинство вселилось в пустующие дома) |
-| `общественные работы` | `town.residentsPerShop=150`, `pupilsPerSchool=60`, `residentsPerHospital=250`, `housesPerLamp=18`, `housesPerTree=8` — нормативы (в базе 9 фонарей и 20 деревьев на 156 домов: не больше 18 и 8 домов на объект); `kinds.<вид>.cost` и `fiscal.treasuryReserve=700` — цена объекта и неприкосновенный запас казны; `town.maxSites=2` — одновременных общественных строек; `town.civicEnabled=false` / `town.improvementEnabled=false` выключают части по отдельности |
-| `уют и прогулки` | `town.lampRadius=5`, `town.treeRadius=4` — радиус действия; `lampShareOfComfort=0.55`, `comfortGrievanceReliefPerDay=0.40`, `comfortTrustPerDay=0.075` — сила уюта; `treeMatureDays=180`, `treeMatureGrowth=0.4` — рост дерева; `utility.strollDesire=4.2` — охота гулять (`-1000` отключает), `strollPull=5.0` — вклад общительности (зелень у дома — вдвое слабее); в базе ≈121.5 тыс. прогулок за 2 года |
+| `стройка и пары` | `construction.enabled=false` — стартовые срубы не закладываются; `kinds.house.cost`, `construction.leaveReserve`, `construction.leaveAge` управляют частотой домов для выросших детей (`population.pairingEnabled=false` выключает пары и собственные семьи: в базе 2 года 2.25 построенных дома (2 стартовых сруба + 0.25 новых) и 19.1 пары, большинство вселилось в пустующие дома) |
+| `общественные работы` | `town.residentsPerShop=150`, `pupilsPerSchool=60`, `residentsPerHospital=250`, `housesPerLamp=18`, `housesPerTree=8` — нормативы (в базе 9 фонарей и 19 деревьев: не больше 18 и 8 домов на объект); `kinds.<вид>.cost` и `fiscal.treasuryReserve=700` — цена объекта и неприкосновенный запас казны; `town.maxSites=2` — одновременных общественных строек; `town.civicEnabled=false` / `town.improvementEnabled=false` выключают части по отдельности |
+| `уют и прогулки` | `town.lampRadius=5`, `town.treeRadius=4` — радиус действия; `lampShareOfComfort=0.55`, `comfortGrievanceReliefPerDay=0.40`, `comfortTrustPerDay=0.075` — сила уюта; `treeMatureDays=180`, `treeMatureGrowth=0.4` — рост дерева; `utility.strollDesire=4.2` — охота гулять (`-1000` отключает), `strollPull=5.0` — вклад общительности (зелень у дома — вдвое слабее); в базе ≈126.3 тыс. прогулок за 2 года |
 | `ритмы дня` | `utility.chronotypeShiftTicks=0` делает всех одинаковыми «средними»; `leaveEarlyMinFactor`/`leaveEarlyMaxFactor` управляют разбросом времени выхода на работу (по умолчанию 15 мин … 1 ч 45 мин до смены); сам ритм вычисляется из черт характера |
+| `общества и драки` | `society.factionsEnabled=false` — нет обществ и накала; `society.splitThreshold`/`civilWarThreshold` — пороги раскола и междоусобицы (понизив их, легко получить «раскол» и «междоусобицу» за годы, а не за десятилетия); `society.tensionPolarization`, `tensionPerFight`, `warExhaustionPerDay` — сила накала и выдыхание войны; `conflict.fightChancePerAgent=0.0004` (в базе 37 драк за 2 года), `fightMinGrievance=25`, `maxFightsPerDay=2`; `conflict.enabled=false` выключает драки |
+| `бунты` | `unrest.riotThreshold=55` (порог восстания), `riotWinShare=0.30` (доля бунтарей, при которой управа уступает), `riotDecisionDays=3`, `riotDolePerResident=1.5` и `doleGrievanceRelief`, `doleUnrestRelief` (цена и сила уступок), `suppressGrievance`, `suppressUnrestDrop` (разгон), `riotLootChancePerTick`/`riotBrawlChancePerTick` (что делают бунтари на площади); `unrest.enabled=false` выключает смуту и бунты |
+| `частные фирмы` | `enterprise.enabled=false` — только муниципальная экономика; `enterprise.maxPrivateFirms=4`, `foundChancePerDay=0.01`, `founderReserve=60`, `founderMinCraft=20`, `founderMinWill=0.5`, `founderMaxEq=0.15`, `farmCost=90`, `farmSlots=14`, `franchiseFeePerDay=70`, `profitTaxRate=0.35`, `keepCash=60`; `fiscal.autoTax=true` включает подстройку ставки налога под казну; `market.wholesalePrice` — оптовая цена (от неё зависит прибыль лавок и хуторов) |
+| `дороги и территория` | `expansion.roadsEnabled`, `roadCostPerCell=5`, `roadCellsPerOrder=8`, `roadSpeedBonus=0.18`, `roadMinWear=2.0`, `roadTreasuryReserve=200`; `expansion.enabled`, `districtStreetLength=7`, `maxDistricts=12`; `Simulation.expandTown()`, `Simulation.freeLots()`, `Simulation.paved[]` |
 
 **Смена поколений (20 лет = 7200 дней, 3 сида, `runs/generations.txt` и `runs/generations.csv`):** городок вырастает
-из ~370 до **446 / 478 / 474** жителей; за 20 лет рождается 183–201, умирает 102–109, образуется 86–102 пары;
-одновременно живы **три поколения** (например, 161 основатель / 181 ребёнок / 104 внука; правнуков ещё нет — внукам
-к концу срока 6–7 лет). Черты характера наследуются и держатся около 0.5 (средние по поколениям — в пределах
-0.47–0.53). Знания делают скачок: 33 у основателей → **84–87** у выросших детей, прошедших школу, → 37–47 у внуков
-6–7 лет (школа идёт полным ходом). **Убеждения дрейфуют от поколения к поколению, но не убегают:** к 20-му году средние
-оси сдвигаются на +0.09 / +0.09 / −0.03 по равенству, −0.04…+0.01 по порядку и −0.16…+0.02 по традиции — направление
-зависит от сида (его задают первый учитель и родительские разговоры: `teacherBeliefInfluence`, `parentInfluenceFactor`),
-а величина ≤0.16 за 20 лет. Разброс внутри поколения быстро сжимается разговорами (σ оси равенства 0.3 → ~0.03 за
-6 лет): в городке складывается общее мнение, и следующее поколение получает его заново с шумом от родителей. Вина: у
-основателей ~55% власть / 44% сам, у детей 75–79% / 21–25% (больше знаний — больше винят власть), у внуков
-42–61% / 39–58%. **Что пока не стабильно на 20 годах:** джини растёт до 0.88–0.90, казна уходит в −93…−150 тыс. М, и
-после первых 3–5 лет управа почти всё время «без денег» (3584–5993 дня из 7200) — общественные работы
-останавливаются на 3 лавках / 2 школах / 2 больницах / 9 фонарях / 20 деревьях, хотя население выросло; выселения
-скачут по сидам (54…426) — бедные молодые пары без детей при зарплате 2.8/ч и цене хлеба 11 тратят на еду ~44 М/день
-против ~41 М дохода и, оставшись без запаса, выселяются и снова снимают жильё (в базе 8 сидов это даёт 0–28 выселений
-за 2 года, у одной пары бывает до 15 выселений подряд). Это следующие кандидаты на настройку (фискальная
-устойчивость, прожиточный минимум молодой семьи).
+из ~370 до **428 / 438 / 428** жителей; за 20 лет рождается 168–176, умирает 115–125; одновременно живы **три
+поколения** (например, 152 основателя / 188 детей / 87 внуков; правнуков ещё нет — внукам к концу срока 6–7 лет).
+Черты характера наследуются и держатся около 0.5 (средние по поколениям — в пределах 0.47–0.53). Знания делают
+скачок: 35–37 у основателей → **82–88** у выросших детей, прошедших школу, → 37–46 у внуков 6–7 лет (школа идёт
+полным ходом). **Убеждения больше не выравниваются разговорами:** у взрослых есть стержень убеждений, к которому они
+тянутся, а воспитание лишь наполовину сгибает врождённые убеждения, поэтому к концу 20-летия в городке рядом живут
+все три общества (у сида 1 — 70 сторонников Традиции, 88 Равенства, 82 Рынка и 40 непримкнувших; накал 28–32), а
+средние оси поколений держатся близко к основателям (сдвиг +0.01…+0.03 по оси, до −0.06 в одном сиде за 20 лет).
+Вина: у основателей ~55% власть / 41–43% сам, у детей 74–78% / 22–26% (больше знаний — больше винят власть), у
+внуков 49–64% / 35–51%. **Что пока не стабильно на 20 годах:** джини растёт до 0.96–0.97, казна уходит в
+−2.1…−2.6 млн М (четыре частные фирмы забирают себе часть прибыли, которую раньше получала казна; за 20 лет
+основано 5–6 фирм, владельцы получили 2.0–2.7 млн М прибыли, казна собрала с них 2.7–3.3 млн пошлин и налогов), и
+после первых лет управа почти всё время «без денег» — общественные работы останавливаются на 3 муниципальных лавках /
+2 школах / 2 больницах (плюс частные лавки и хутора), 9 фонарях и 19 деревьях, хотя население выросло; выселения
+скачут по сидам (71…352 за 20 лет); драк 460–701 за 20 лет (погибло 3–13); в базе 8 сидов за 2 года — 37 драк
+(погиб 1) и 0 бунтов. Это следующие кандидаты на настройку (долги казны и банкротство города, прожиточный минимум
+молодой семьи, судьба казённых служб при олигархии).
+
+**Век (120 лет, 4 сида, `runs/century/default_120y.txt` и `.csv`):** городок вырастает с ~370 до **858–871**
+жителей (пик 859–880) и к концу века стоит на ровном киле: сытость 77–78, доверие 54, обида 2–4, накал обществ
+4–9 (после 20–40 в первые десятилетия), смута 0–10; все четыре сида получают одну концовку — **«Купцы у власти»**
+(олигархия): работают четыре частные фирмы (за век основывалось 16–19, но владельцы старятся и умирают, фирмы
+переходят городу, а их наследники заводят новые), джини 0.93–0.97, казна в долгу −9.1…−12.0 млн М (к 30-му году
+−3.3…−4.4 млн), поэтому общественные работы встают после первых лет: 11–13 лавок и 11–12 ферм (3 муниципальные +
+хутора), 276–369 домов (+126…219 срубов), мостовых 11–38 клеток, новых посадов 0 (плановых участков хватило).
+За век 1640–1760 рождений, 1150–1280 смертей (240–346 голодных), 393–1346 выселений, 710–760 пар, 3.5–4.4 тыс.
+драк (54–79 погибших), но **ни одного бунта и ни одной междоусобицы**; общества живы: Традиция 9–22%, Равенство
+15–44%, Рынок 8–26%, остальные — непримкнувшие. Это устойчивость без развития: город держится на плаву, а его
+казна и общественная жизнь медленно переходят в руки торговцев. Толчок к другим концовкам дают параметры (сценарии
+ниже): хлебный кризис, налог, плата за жильё, накал обществ.
+
+**Другие концовки (сценарии «века»: 1 сид, 15–30 лет, `runs/century/*.txt` и `.csv`):**
+
+| Сценарий | Чем отличается от базы | Что вышло |
+|---|---|---|
+| `war` (30 лет) | `society.tensionPolarization=4`, `splitThreshold=35`, `civilWarThreshold=50`, `tensionPerFight=3` | **«Междоусобица»**: накал 95–98, 10 679 дней усобицы, 15.5 тыс. драк (210 погибших), население 377 → 210, казна −3.27 млн, 4 фирмы, 14 клеток мостовых |
+| `split` (30 лет) | `tensionPolarization=3`, `splitThreshold=30`, `civilWarThreshold=90` | **«Раскол»**: 10 718 дней раскола (и 4 854 дня усобицы в начале), 12.1 тыс. драк (162 погибших), 382 → 286, накал 50 в конце |
+| `bread13` (20 лет) | `market.foodPriceStart=13` | **«Вымирание»**: 81 бунт (80 уступок, 9 погибших бунтарей, 17.9 тыс. М хлебных выдач), 3.0 тыс. драк (90 погибших), 255 голодных смертей, 352 выселения; город вымер |
+| `tax40` (20 лет) | `fiscal.taxRate=0.4` | **«Вымирание»**: 69 бунтов (67 уступок, 1 разгон, 21.8 тыс. выдач), 258 голодных смертей, 95 погибших в драках; город вымер |
+| `rent6` (15 лет) | `fiscal.housingTaxPerDay=6` | **«Запустение»**: 269 бунтов — 147 уступок и 122 разгона (95 погибших бунтарей, 46 тыс. выдач), 9 677 выселений, 372 → 136 жителей |
+| `nofirms` (30 лет) | `enterprise.enabled=false` | **«Тихий застой»**: 425 → 418 жителей, казна −39 тыс. (а не −3.4 млн), 66 клеток мостовых, 3 лавки, 3 фермы, 681 драка (23 в год, без бунтов), джини 0.86 |
+
+«Бунт и уступки» и «Кровавый бунт» как концовки получены в тестах (сценарии с многочисленным и малым бунтом) и в
+свипе `wage=4` (1 и 1 сид из 3); в `rent6` оба исхода идут вперемешку, но город в итоге пустеет. «Процветание» —
+это концовка растущего городка первых лет (сид 2 базы); «Купцы у власти» — то, во что вырастает спокойная база к
+веку.
 
 Базовые параметры стоят на «полке устойчивости»: небольшой сдвиг цены, зарплаты, налога или платы за жильё переводит
 городок из уюта в кризис — это удобно для экспериментов и для будущих рычагов игрока. Казна — общий рычаг развития:
@@ -772,18 +921,34 @@ desktop/     libGDX 1.14.2: DesktopLauncher + SimApp (рендер, свет д�
 
 ## Чего здесь ещё нет (следующие шаги)
 
-0. **Управа-совет — усложнение поведения:** базовые элементы уже есть (дефицит, прошения, общественное давление,
+0. **Реальная жизнь — что дальше (базовые элементы уже в ядре, см. `society.*`, `conflict.*`, `unrest.*`,
+   `enterprise.*`, `expansion.*`, `endings.*`):**
+   - **долги и банкротство города:** сейчас глубокая казна (из-за частных фирм она уходит в −9…−12 млн М за век)
+     ничем, кроме остановки общественных работ, не грозит; следующий шаг — дефолт/секвестр: невыплата жалоб
+     служащим, сокращение пособий, заимствования, распродажа муниципальных лавок, и как следствие — новые
+     причины для недовольства;
+   - **общества глубже:** выборы главы управы по обществам, партийные списки и программы, сходы и стачки, милиция
+     и кварталы под контролем стороны, переговоры и коалиции, отделение посада;
+   - **частное глубже:** мастерские и пекарни, конкуренция цен, банкротства и переход фирм, наёмные управляющие,
+     частные дороги и дома под заказ, земельные участки на выселках;
+   - **бунт и власть:** требования бунтовщиков (не только хлеб: отставка, снижение налога, стройка), торг с
+     управой, роль писарей и главы в разгоне/уступках, летопись восстаний;
+   - **дороги и земля:** мостовые по расписанию/по нужде, новые посады с собственной управой и рынком, миграция
+     между посадами, край карты как граница уезда;
+   - **UI:** показать смуту, накал и общества, мощёные улицы и новые посады в сводке/карточках (пока в ядре и
+     отчётах; на карте уже рисуются плиты мостовых и цвет бунтующих).
+   - **долгие прогоны:** 10×120 лет с разными параметрами возни/обществ/фирм как отдельные сценарии-«эпохи»;
+     сейчас есть `runs/century/` (век по умолчанию и несколько сценариев).
+1. **Управа-совет — усложнение поведения:** базовые элементы уже есть (дефицит, прошения, общественное давление,
    убеждения и влияние главы, темперамент выбора — см. `town.council*`); дальше на их основе: несколько писарей
    спорят/голосуют, жалобы адресно (кто просит, тот и влияет), подкуп и лобби, выборы/смена главы, ответ на прошения
    (удовлетворить/отказать) и наказание/награда на выборах, коррупция подрядчиков, областные указы сверху.
-1. **Медицина глубже:** эпидемии с очередью к лекарю и карантином как рычагом игрока, частная аптека, детская
+2. **Медицина глубже:** эпидемии с очередью к лекарю и карантином как рычагом игрока, частная аптека, детская
    смертность и продолжительность жизни, санитарные условия жилья.
-2. **Организации и частное:** владелец-директор, открытие своего дела, конкуренция, банкротства, частные стройки
+3. **Организации и частное:** владелец-директор, открытие своего дела, конкуренция, банкротства, частные стройки
    (мастерские, дома под заказ, подрядчики) и выбор игрока, что строить из казны (лавка, школа, больница, фонари,
    деревья, дороги), должности (заведующий, прораб…), госсектор и казна как рычаг.
-3. **Город с нуля:** тропы→дороги с мощением, водопровод и мосты, рост и убыль кварталов, миграция, расширение
-   плана за счёт новых улиц по мере роста населения.
-4. **Фракции и заговоры:** клики → фракции → партии, требования, эскалация (прошение → стачка → бунт → штурм).
+4. **Город с нуля:** водопровод и мосты, рост и убыль кварталов, миграция, окраины и выселки.
 5. **Правительство (игрок):** комната-кабинет, чиновники, охрана, указы-рычаги (налог, цена, пособие, стройка),
    доверие, делегации, толпа у двери.
 6. **Упаковка:** сценарии с целями и оценкой, хроника-газета, «нить причинности», дневник в UI.
@@ -794,13 +959,20 @@ desktop/     libGDX 1.14.2: DesktopLauncher + SimApp (рендер, свет д�
 gradlew.bat :core:test
 ```
 
-40 тестов (включая дневную историю объектов для графиков карточек, пресет «1 год в секунду», базовые элементы
+47 тестов (включая дневную историю объектов для графиков карточек, пресет «1 год в секунду», базовые элементы
 управы-совета: дефицит выбирает самую перегруженную службу, прошения семей продвигают школу вперёд большего
 дефицита больницы и обнуляются заказом, убеждения главы перекашивают выбор, без писарей решений нет, старый режим
 `councilEnabled=false` работает как раньше; **смену поколений:** выросшие дети образуют пары, внуки рождаются и живы
 при живых родителях, черты наследуются, школьники знают намного больше основателей, а выросшие дети осваивают
 ремесло, и с `pairingEnabled=false` пар и внуков нет; **вину:** в спокойном городке власть и себя винят примерно
-поровну, эгалитарии винят богатых, традиционалисты — чужаков): детерминизм сида, инварианты на 2 годах и на экстремальных наборах параметров, консистентность
+поровну, эгалитарии винят богатых, традиционалисты — чужаков; **реальную жизнь:** три общества вырастают из
+стержня убеждений, равные и рыночники противоположны по убеждениям, накал между ними есть, но город не на войне (и
+`factionsEnabled=false` выключает всё); разгневанная толпа доводит дело до драки (и не больше одной в день), драка
+ранит, калечит и учитывается, а с `conflict.enabled=false` драк нет; многочисленный бунт уводит жителей с работы на
+площадь (`TaskType.RIOT`) и вырывает у управы хлебные выдачи из казны (концовка «Бунт и уступки»); малый бунт
+разгоняют, растёт обида (концовка «Кровавый бунт»); частная фирма основывается, работает, платит владельцу и казне, а
+`enterprise.enabled=false` её выключает; мостовые мостятся за счёт казны, новый посад прокладывает улицу и участки, а
+лимит `maxDistricts=0` не даёт расти; голод в городе даёт концовку «Вымирание»): детерминизм сида, инварианты на 2 годах и на экстремальных наборах параметров, консистентность
 слотов/очередей, «город живёт и торгует», реакция на низкие зарплаты без пособия, налоги и пособия через казну,
 выселение и бездомность при тяжёлом налоге на жильё, календарь по дням/месяцам/годам, взросление/школа/регистрация
 граждан, пропорции скоростей `SimSpeed`, захват предыдущих позиций для плавной интерполяции и бодрый шаг, течение

@@ -11,5 +11,6 @@ public enum TaskType {
     STROLL,
     SCHOOL,
     REGISTER,
-    HEAL
+    HEAL,
+    RIOT
 }

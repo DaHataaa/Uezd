@@ -101,6 +101,22 @@ public final class DailySnapshot {
     public double hhArrears;
     public double spoiledFood;
 
+    // societies, conflicts, unrest, private enterprise, expansion
+    public double unrest;
+    public boolean rioting;
+    public double factionTension;
+    public boolean civilWar;
+    public int factionTrad;
+    public int factionEq;
+    public int factionMarket;
+    public int factionNone;
+    public long fights;
+    public long privateFirms;
+    public double privateProfit;
+    public double privateSubsidies;
+    public int pavedCells;
+    public int districts;
+
     // running price range
     public double priceMin;
     public double priceMax;

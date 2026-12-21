@@ -20,6 +20,8 @@ public final class Building {
     public Type plannedType = Type.HOUSE;
     /** CONSTRUCTION: grown-up child who will move into a house commissioned by the family (-1 = municipal house). */
     public int plannedAgent = -1;
+    /** CONSTRUCTION: household that pays for a private firm (shop, farm); -1 for municipal works. */
+    public int plannedOwnerHouseholdId = -1;
     /** TREE: growth 0 (sapling) .. 1 (mature). */
     public double growth = 1.0;
     /** Tick when the building was completed (lamps, trees, houses, civic buildings). */
@@ -28,6 +30,7 @@ public final class Building {
     /** Builder-hours needed to finish the construction site (by its planned type). */
     public double workHours(Params p) {
         return switch (plannedType) {
+            case FARM -> p.enterprise.farmWorkHours;
             case SHOP -> p.kinds.shop.workHours;
             case SCHOOL -> p.kinds.school.workHours;
             case HOSPITAL -> p.kinds.hospital.workHours;

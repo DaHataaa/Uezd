@@ -177,6 +177,7 @@ public final class Diary {
             case HEAL -> t.phase == Task.MOVING ? "идёт в больницу" : (prev == TaskType.HEAL ? null : "лечится у лекаря");
             case STROLL -> prev == TaskType.STROLL ? null
                     : t.phase == Task.MOVING ? (kid ? "идёт гулять" : "идёт гулять по городку") : "гуляет по городку";
+            case RIOT -> t.phase == Task.MOVING ? "идёт бунтовать на площадь" : (prev == TaskType.RIOT ? null : "бунтует на площади");
             case IDLE -> homeless
                     ? (prev == TaskType.IDLE ? null : "отдыхает на улице")
                     : t.phase == Task.MOVING ? "идёт домой"

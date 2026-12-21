@@ -44,6 +44,16 @@ public final class Agent {
     public double eqAxis;     // -1 market ... +1 equality
     public double orderAxis;  // -1 freedom ... +1 order
     public double tradAxis;   // -1 progress ... +1 tradition
+    /** Core convictions (formed by the age of 16): adults drift from them in talks but are pulled back to them. */
+    public double coreEq;
+    public double coreOrder;
+    public double coreTrad;
+    /** Convictions a child was born with (inherited from the parents with noise); upbringing only partly bends them. */
+    public double inhEq;
+    public double inhOrder;
+    public double inhTrad;
+    /** The society (camp of convictions) the agent belongs to as an adult. */
+    public Faction faction = Faction.NONE;
 
     // --- political attitude, 0..100
     public double trust;
